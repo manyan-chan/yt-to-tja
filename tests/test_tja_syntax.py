@@ -403,6 +403,45 @@ def test_gogo_dead_air_does_not_hallucinate_five_note_burst():
     assert sum(1 for c in oni_measures[5] if c in "1234") <= 4
 
 
+def test_padded_measure0_positive_offset_preserves_soft_pickup():
+    """Positive OFFSET: (3 beats of pre-audio zeros in Measure 0) must not dilute a soft 1-beat pickup below rms_floor."""
+    bpm = 140.0
+    beat_dur = 60.0 / bpm
+    step_dur = beat_dur / 4.0
+    # 3 beats of pre-audio padding before t=0 -> first_beat_sec = -3*beat_dur -> positive OFFSET
+    first_beat_sec = round(-3.0 * beat_dur, 4)
+    analysis = _make_synthetic_analysis(num_measures=10, bpm=bpm, first_beat_sec=first_beat_sec)
+
+    # Measure 0 steps 0..11 are pre-audio (time_sec < 0 -> zero RMS/onset); steps 12..15 are a soft 1-beat pickup
+    for s in analysis.steps:
+        if s.measure_index == 0:
+            if s.step_index < 12:
+                s.time_sec = round(first_beat_sec + s.step_index * step_dur, 4)
+                s.rms = 0.0
+                s.onset_strength = 0.0
+                s.is_onset_peak = False
+            else:
+                s.time_sec = round((s.step_index - 12) * step_dur, 4)
+                # Soft pickup: above rms_floor on its own, but 4/16 dilution would drop it below rms_floor!
+                s.rms = 0.16
+                s.onset_strength = 4.8 if s.step_index in (12, 14) else 0.3
+                s.is_onset_peak = s.step_index in (12, 14)
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Positive Offset Pickup Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    assert "OFFSET:1.286" in tja_text or analysis.offset_sec > 0.0
+    oni_measures = [ln.strip()[:-1] for ln in tja_text.splitlines() if ln.strip().endswith(",")]
+    # Leading pre-audio steps stay '0', while the soft pickup on beat 4 (steps 12..15) is preserved!
+    assert oni_measures[0][:12] == "0" * 12
+    assert any(c in "1234" for c in oni_measures[0][12:]), (
+        f"Soft pickup in padded Measure 0 was diluted and dropped: {oni_measures[0]}"
+    )
+
+
 def test_quiet_verse_and_loud_chorus_both_preserve_downbeats():
     """Local adaptive normalization places notes in quiet verses AND protects Beat 1 downbeats."""
     analysis = _make_synthetic_analysis(num_measures=16, bpm=136.0, first_beat_sec=0.8)

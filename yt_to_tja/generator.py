@@ -42,9 +42,12 @@ VALID_MEASURE_DIVISORS = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
 # Format: (mask_8, verse_bonus, gogo_bonus, min_energy_required, is_16th_compound)
 # ---------------------------------------------------------------------------
 HALF_TEMPLATES_ONI: Tuple[Tuple[str, float, float, float, bool], ...] = (
-    # Quiet / breathing rests (avoid quarter-note monotony in active Oni verses!)
+    # Quiet / breathing rests & clean beat-2/beat-4 pickups (essential for padded Measure 0 pickups & post-rest entries!)
     ("00000000", 0.00, 0.00, 0.00, False),
     ("10000000", 0.02, -0.10, 0.00, False),
+    ("00001000", 0.02, -0.06, 0.00, False),
+    ("00001010", 0.08, 0.04, 0.00, False),
+    ("00001110", 0.12, 0.16, 0.12, True),
     ("10001000", -0.02, -0.12, 0.00, False),
     # Lively 8th-note Verse backbone
     ("10101000", 0.22, 0.04, 0.00, False),
@@ -875,8 +878,16 @@ def _build_master_oni_rhythm_masks(
             blocked_in_m = any((m_start + s) in blocked_indices for s in range(subdivisions))
             has_roll.append(blocked_in_m)
 
-            mean_rms_m = float(np.mean([steps[m_start + s].rms for s in range(subdivisions)]))
-            if mean_rms_m < rms_floor:
+            # Average RMS only over in-audio steps (time_sec >= 0.0) so a padded Measure 0
+            # with positive OFFSET: (leading pre-audio zeros) never dilutes a soft pickup below rms_floor.
+            in_audio_rms = [
+                steps[m_start + s].rms
+                for s in range(subdivisions)
+                if steps[m_start + s].time_sec >= 0.0
+            ]
+            mean_rms_m = float(np.mean(in_audio_rms)) if in_audio_rms else 0.0
+            max_rms_m = max(in_audio_rms) if in_audio_rms else 0.0
+            if mean_rms_m < rms_floor and max_rms_m < rms_floor * 1.5:
                 masks.append("0" * subdivisions)
                 continue
 
