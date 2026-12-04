@@ -80,6 +80,22 @@ HALF_TEMPLATES_ONI: Tuple[Tuple[str, float, float, float, bool], ...] = (
     ("11111111", 0.04, 0.26, 0.54, True),  # 8-note Go-Go climax stream (11221122)
 )
 
+# Curated Official Namco Normal Half-Measure (8th-note grid ONLY: even indices 0, 2, 4, 6)
+# Format: (mask_8, verse_bonus, gogo_bonus, gogo_or_turnaround_only)
+# Grounded in official Namco Normal grammar (10101000 DDD-/KKK- + 10000000 half-note breaths, rare 10101010).
+HALF_TEMPLATES_NORMAL: Tuple[Tuple[str, float, float, bool], ...] = (
+    ("00000000", 0.00, -0.10, False),
+    ("10000000", 0.16, 0.04, False),   # D------- (authentic Namco half-note breathing rest!)
+    ("00001000", 0.04, -0.06, False),  # ----K--- (beat-2/4 pickup)
+    ("10100000", 0.24, 0.18, False),   # D-D----- (punchy pair + breath!)
+    ("00001010", 0.16, 0.14, False),   # ----D-K- (pickup pair!)
+    ("10001000", 0.08, -0.06, False),  # D---K--- (quarter pulse; penalized if repeated >2 halves!)
+    ("10101000", 0.38, 0.42, False),   # D-D-D--- / K-K-K--- (primary Namco Normal 3-note 8th groove!)
+    ("10001010", 0.26, 0.30, False),   # D---D-D- (classic syncopated 8th answer!)
+    ("00101010", 0.16, 0.22, False),   # --D-D-K- (offbeat 3-note answer!)
+    ("10101010", -0.06, 0.16, True),   # D-D-K-K- (rare Go-Go/turnaround climax burst only!)
+)
+
 # Canonical alternating-hand RLR/LRL compound vocabularies (16th-note clusters len 2..8)
 CLUSTER_VOCAB_ARCADE: Dict[int, Tuple[str, ...]] = {
     2: ("11", "22", "12", "21"),
@@ -132,8 +148,8 @@ PATTERN_FLOW_BONUS: Dict[str, float] = {
     "221": 0.40,
     "121": 0.34,
     "212": 0.32,
-    "111": 0.20,
-    "222": 0.16,
+    "111": 0.40,
+    "222": 0.38,
     "122": 0.24,
     "211": 0.22,
     "1122": 0.44,
@@ -495,7 +511,7 @@ def _viterbi_color_phrase(
                     if nr >= max_run and preset.name in ("Easy", "Normal"):
                         run_pen -= 0.45
 
-                # Color-switch flow bonus/penalty depending on gap
+                # Color-switch flow bonus/penalty depending on gap (bold Namco Red-vs-Blue blocks over ping-pong!)
                 switch_adj = 0.0
                 if nc != pc:
                     if gap == 1:
@@ -503,13 +519,21 @@ def _viterbi_color_phrase(
                         switch_adj = 0.10 if pr >= 2 else -0.04
                     elif gap == 2:
                         if preset.name in ("Hard", "Oni"):
-                            # Groovy 8th-note Don/Ka alternation (10201020, 10102020)
-                            switch_adj = 0.14
+                            # Prefer bold 2-beat/4-beat color blocks (20201110, 10110110 20220220) over D-K-D-K ping-pong!
+                            if pr == 1:
+                                switch_adj = -0.08
+                            else:
+                                switch_adj = 0.14 if is_strong_beat else 0.10
                         elif preset.name == "Normal":
-                            # Block D-K-D-K ping-pong chains on Normal; reward clean switch after grouped pairs/triplets!
-                            switch_adj = -0.22 if pr == 1 else 0.16
+                            # Block D-K-D-K ping-pong chains on Normal; reward clean switch at half-bar / after grouped bursts!
+                            switch_adj = -0.22 if pr == 1 else (0.18 if is_strong_beat else 0.12)
                         else:
                             switch_adj = -0.06
+                    elif gap == 4 and preset.name == "Normal":
+                        # Group Normal colors by half-bar/bar (10001000 20002000) instead of beat-by-beat 10002000!
+                        switch_adj = 0.14 if is_strong_beat else -0.14
+                    elif gap == 4 and preset.name in ("Hard", "Oni"):
+                        switch_adj = 0.10 if is_strong_beat else -0.04
                     elif preset.name == "Easy":
                         # Easy prefers gentle 2-4 note phrases rather than switching every quarter note
                         switch_adj = -0.10
@@ -517,9 +541,15 @@ def _viterbi_color_phrase(
                     if gap == 1 and pr == 1:
                         # Natural double before switch (112, 221, 1122)
                         switch_adj = 0.12
+                    elif gap == 2 and preset.name in ("Hard", "Oni") and pr == 1:
+                        # Reward crisp 2-beat same-color blocks (1010 -> 2020) before switching
+                        switch_adj = 0.14
                     elif gap == 2 and preset.name == "Normal" and pr in (1, 2):
-                        # Reward crisp grouped Normal 8th chunks (DDK, DDD, KKD, DDKK)
-                        switch_adj = 0.16
+                        # Reward crisp grouped Normal 8th chunks (DDD, KKK, DDK, KKD)
+                        switch_adj = 0.18
+                    elif gap == 4 and preset.name == "Normal" and not is_strong_beat and pr <= 3:
+                        # Keep same color within a half-bar (10001000 / 20002000)
+                        switch_adj = 0.18
                     elif gap >= 4 and preset.name == "Easy" and pr <= 3:
                         switch_adj = 0.06
 
@@ -563,28 +593,43 @@ def _pick_best_cluster_motif(
     prefer_compound: bool,
     prev_cluster_pat: Optional[str],
     prev_note_color: Optional[str] = None,
+    prefer_same_color_triplets: bool = False,
 ) -> str:
-    """Select the canonical Taiko 16th-note motif balancing [-1, +1] timbre, Viterbi continuity, and call-and-response."""
+    """Select the canonical Taiko motif balancing [-1, +1] timbre, color-block contrast, and call-and-response.
+
+    Following authentic Namco charting grammar:
+      - Never penalizes 3-note same-color triplets (111 / 222); instead rewards contrasting them with neighboring notes
+        (e.g. 20201110, 11102220).
+      - Reserves the monotone penalty (-0.40) for >=4-note streams so 4/5/7/8-note Oni bursts stay alternating compounds.
+      - On Hard & Normal (`prefer_same_color_triplets=True`), strongly favors crisp 111/222 triplets over Oni compounds.
+    """
     best_pat = vocab[0]
     best_val = -1e9
     inverted_prev = _invert_colors(prev_cluster_pat) if prev_cluster_pat else None
 
     for pat in vocab:
         val = PATTERN_FLOW_BONUS.get(pat, 0.0)
-        if prefer_compound and len(pat) >= 3:
-            is_monotone = len(set(pat)) == 1
+        is_monotone = len(set(pat)) == 1
+        if len(pat) >= 4 and prefer_compound:
             val += -0.40 if is_monotone else 0.20
-        # Strongly reward symmetrical call-and-response pairs within the same phrase (112 -> 221, 11212 -> 22121)!
+        elif len(pat) == 3:
+            if prefer_same_color_triplets and is_monotone:
+                val += 0.30
+            elif prefer_compound and not is_monotone:
+                val += 0.08
+        # Strongly reward symmetrical call-and-response pairs within the same phrase (111 -> 222, 112 -> 221, 11212 -> 22121)!
         if inverted_prev and pat == inverted_prev:
             val += 0.34
         # Mildly discourage repeating the exact same color pattern back-to-back unless audio demands it
         if prev_cluster_pat and pat == prev_cluster_pat and len(pat) >= 3:
-            val -= 0.12
-        # Preserve smooth color flow out of the immediately preceding Viterbi-colored 8th note (gap <= 2):
-        # alternating into a contrasting entry color (e.g. 20 -> 112, 10 -> 221) avoids jarring single-color pileups.
+            val -= 0.14
+        # Preserve bold color-block contrast out of the immediately preceding Viterbi-colored note:
+        # e.g. 20 -> 111, 10 -> 222, 20 -> 112! Penalize monotone pileups (10 -> 111).
         if prev_note_color in ("1", "2"):
             if pat[0] != prev_note_color:
-                val += 0.15
+                val += 0.22 if (len(pat) == 3 and is_monotone) else 0.15
+            elif is_monotone:
+                val -= 0.45
             elif len(pat) >= 2 and pat[0] == prev_note_color and pat[1] == prev_note_color:
                 val -= 0.10
         for ch, sc in zip(pat, ka_scores):
@@ -696,9 +741,10 @@ def _optimize_colors_viterbi_and_motifs(
                         pattern = _pick_best_cluster_motif(
                             chunk_scores,
                             CLUSTER_VOCAB_ARCADE[chunk_len],
-                            prefer_compound=(in_gogo or preset.name == "Oni"),
+                            prefer_compound=(preset.name == "Oni"),
                             prev_cluster_pat=prev_pat_by_len.get(chunk_len),
                             prev_note_color=prev_note_col,
+                            prefer_same_color_triplets=(preset.name == "Hard"),
                         )
                         prev_pat_by_len[chunk_len] = pattern
                         for idx, ch in zip(chunk_indices, pattern):
@@ -746,9 +792,10 @@ def _optimize_colors_viterbi_and_motifs(
                             pattern = _pick_best_cluster_motif(
                                 chunk_scores,
                                 normal_eighth_vocab[chunk_len],
-                                prefer_compound=in_gogo_n,
+                                prefer_compound=False,
                                 prev_cluster_pat=prev_pat_by_len_n.get(chunk_len),
                                 prev_note_color=prev_note_col_n,
+                                prefer_same_color_triplets=True,
                             )
                             prev_pat_by_len_n[chunk_len] = pattern
                             for idx, ch in zip(chunk_indices, pattern):
@@ -1159,11 +1206,13 @@ def _reduce_oni_masks_hierarchically(
         (1.0 - gogo_frac) * preset.target_verse_npm + gogo_frac * preset.target_gogo_npm
     ) * sens_mult * style_mult
 
-    def _reduce_measure_hard(mask: str, m_sig: np.ndarray, in_gogo: bool, keep_thresh: float) -> str:
-        # Keep Hard genuinely FUN: preserve crisp 3-note clusters (112/221/121) AND Go-Go 5-note bursts (11212)!
-        # Only prune long 6-8 note Oni streams down to 3- or 5-note bursts with clean breathing space!
+    def _reduce_measure_hard(
+        mask: str, m_sig: np.ndarray, in_gogo: bool, keep_thresh: float, is_climax: bool = False
+    ) -> str:
+        # Clearly separate Hard (~3.2 NPS, crisp 3-note 111/222 triplets) from Oni (~4.6 NPS, 5/7-note compounds)!
+        # Reserve rare 5-note bursts on Hard strictly for 8-bar Go-Go climaxes; prune all other runs to <= 3 notes.
         arr = list(mask)
-        max_cluster = 5 if in_gogo else 3
+        max_cluster = 5 if (in_gogo and is_climax) else 3
         i = 0
         while i < 16:
             if arr[i] == "1":
@@ -1180,16 +1229,13 @@ def _reduce_oni_masks_hierarchically(
             else:
                 i += 1
 
-        # Protect iconic 3-note & 5-note clusters in Go-Go Time (only trim extra odd 16ths in Verse or >5 runs)
+        # Protect clean 3-note triplets in Go-Go Time while trimming extra odd 16ths in Verse
         for s in (1, 3, 5, 7, 9, 11, 13, 15):
             if arr[s] == "1":
-                # Check if this odd 16th is the heart of a clean 3-note (1110) or 5-note (111110) cluster
-                is_clean_triplet_or_five = (
-                    (s > 0 and arr[s - 1] == "1") and (s < 15 and arr[s + 1] == "1")
-                )
-                if in_gogo and is_clean_triplet_or_five:
+                is_clean_triplet = (s > 0 and arr[s - 1] == "1") and (s < 15 and arr[s + 1] == "1")
+                if in_gogo and is_clean_triplet:
                     continue
-                eff_thresh = keep_thresh * (0.45 if in_gogo else 0.78)
+                eff_thresh = keep_thresh * (0.60 if in_gogo else 0.85)
                 if float(m_sig[s]) < eff_thresh:
                     arr[s] = "0"
         # Clean up any accidental isolated odd 16th created by trimming
@@ -1200,28 +1246,110 @@ def _reduce_oni_masks_hierarchically(
                 if not left_on and not right_on:
                     arr[s] = "0"
         for s in (2, 6, 10, 14):
-            if arr[s] == "1" and float(m_sig[s]) < keep_thresh * 0.65:
+            if arr[s] == "1" and float(m_sig[s]) < keep_thresh * 0.72:
                 l16 = (s > 0 and arr[s - 1] == "1")
                 r16 = (s < 15 and arr[s + 1] == "1")
                 if not l16 and not r16:
                     arr[s] = "0"
         return "".join(arr)
 
-    def _reduce_measure_normal(mask: str, m_sig: np.ndarray, in_gogo: bool, keep_thresh: float) -> str:
-        # Strictly 8th-note grid (0, 2, 4, 6, 8, 10, 12, 14) -> ZERO odd 16ths!
-        arr = ["0"] * 16
-        for s in (0, 4, 8, 12):
-            if mask[s] == "1" and (s == 0 or float(m_sig[s]) >= keep_thresh * 0.45):
-                arr[s] = "1"
-        for s in (2, 6, 10, 14):
-            if mask[s] == "1":
-                eff_t = keep_thresh * (0.82 if in_gogo else 1.05)
-                if float(m_sig[s]) >= eff_t:
-                    arr[s] = "1"
-        # Protect downbeat if Oni had it
-        if mask[0] == "1":
-            arr[0] = "1"
-        return "".join(arr)
+    def _fit_normal_half_template(
+        oni_half: str,
+        half_sig: np.ndarray,
+        in_gogo: bool,
+        is_first_half: bool,
+        is_turnaround: bool,
+        keep_thresh: float,
+        recent_halves: Sequence[str],
+        prev_ended_active: bool,
+    ) -> str:
+        """Select a curated 8th-note Normal half-measure template derived from Oni + audio signal.
+
+        Replaces quarter-biased thresholding so Normal plays real Taiko D-D-K- / D---D-K- phrasing
+        with breathing rests instead of collapsing into a 1---2---1---2--- quarter-note metronome!
+        """
+        best_mask = "00000000"
+        best_score = -1e9
+        quarter_only_masks = ("10001000", "10000000", "00001000")
+        recent_q_streak = 0
+        for rm in reversed(recent_halves[-4:]):
+            if rm in quarter_only_masks:
+                recent_q_streak += 1
+            else:
+                break
+
+        for mask, verse_bonus, gogo_bonus, gogo_only in HALF_TEMPLATES_NORMAL:
+            if gogo_only and not (in_gogo or is_turnaround):
+                continue
+            # Never start a 4-note 10101010 burst right after an active slot-6 note (keeps chains <= 4)
+            if mask == "10101010" and prev_ended_active:
+                continue
+
+            score = gogo_bonus if in_gogo else verse_bonus
+            if is_turnaround and mask in ("10101000", "00101010", "10101010"):
+                score += 0.10
+
+            # Strongly penalize repeating pure quarter-note pulses (>1 half in a row) so metronomes can't loop
+            if mask in quarter_only_masks and recent_q_streak >= 1:
+                score -= 0.28 * recent_q_streak
+                if mask == "10001000" and recent_q_streak >= 2:
+                    score -= 0.35
+
+            # Anti-staleness freshness across recent 4 halves
+            if recent_halves and mask != "00000000":
+                recent_hits = sum(1 for rm in recent_halves[-4:] if rm == mask)
+                if recent_hits >= 1:
+                    score -= 0.22 * recent_hits
+                if recent_halves[-1] == mask:
+                    score -= 0.14
+
+            for j in (0, 2, 4, 6):
+                raw_sig = float(half_sig[j])
+                oni_active = (
+                    oni_half[j] == "1"
+                    or (j > 0 and oni_half[j - 1] == "1")
+                    or (j + 1 < 8 and oni_half[j + 1] == "1")
+                )
+                sig = raw_sig + (0.18 if (j == 0 and is_first_half and oni_half[0] == "1") else 0.0)
+                if mask[j] == "1":
+                    score += sig - keep_thresh
+                    if not oni_active:
+                        score -= 0.55
+                    if raw_sig < 0.12:
+                        score -= 0.45
+                else:
+                    if oni_half[j] == "1" and sig > keep_thresh + 0.35:
+                        score -= (sig - keep_thresh - 0.35) * 0.30
+
+            if score > best_score:
+                best_score = score
+                best_mask = mask
+
+        return best_mask
+
+    def _reduce_measure_normal(
+        mask: str,
+        m_sig: np.ndarray,
+        in_gogo: bool,
+        keep_thresh: float,
+        is_turnaround: bool = False,
+        recent_halves: Optional[List[str]] = None,
+    ) -> str:
+        # Curated 8th-note half-measure templates (0, 2, 4, 6, 8, 10, 12, 14) -> ZERO odd 16ths!
+        rec = recent_halves if recent_halves is not None else []
+        prev_end = bool(rec and rec[-1][6] == "1")
+        h1 = _fit_normal_half_template(
+            mask[:8], m_sig[:8], in_gogo, True, False, keep_thresh, rec, prev_end
+        )
+        if mask[0] == "1" and h1 == "00000000" and float(m_sig[0]) >= max(0.22, keep_thresh * 0.55):
+            h1 = "10000000"
+        h2 = _fit_normal_half_template(
+            mask[8:], m_sig[8:], in_gogo, False, is_turnaround, keep_thresh, rec + [h1], h1[6] == "1"
+        )
+        if recent_halves is not None:
+            recent_halves.append(h1)
+            recent_halves.append(h2)
+        return h1 + h2
 
     def _reduce_measure_easy(mask: str, m_sig: np.ndarray, in_gogo: bool, keep_thresh: float) -> str:
         # Strictly quarter-note grid (0, 4, 8, 12) -> gentle, readable Easy chart!
@@ -1238,32 +1366,80 @@ def _reduce_oni_masks_hierarchically(
         return "".join(arr)
 
     def _enforce_normal_cluster_cap(raw_masks: List[str]) -> List[str]:
-        """Strictly enforce Normal's max_cluster_len (3) / max_gogo_cluster_len (4) across measure boundaries.
+        """Enforce Normal's anti-metronome guarantee AND cross-measure 8th-note cluster cap (3 Verse / 4 Go-Go).
 
-        Drops the weakest off-beat (steps 2, 6, 10, 14; never beat 1 or beat 3) inside any 8th-note chain
-        exceeding the preset limit so Normal breathes naturally instead of chaining 8-13 straight 8ths!
+        1) Guarantees at most 2 consecutive active pure-quarter bars: on a 3rd pure-quarter bar in a row,
+           promotes the strongest off-beat 8th (2, 6, 10, 14) supported by Oni or audio signal and drops
+           a weak quarter beat (4 or 12) when needed for clean breathing room.
+        2) Enforces max_cluster_len (3) / max_gogo_cluster_len (4) across measure boundaries by dropping
+           the weakest off-beat (never beat 1 or beat 3) without re-creating >=3 quarter-only bars in a row.
         """
         if preset.name != "Normal" or subdivisions != 16:
             return raw_masks
 
         grid_arr = [list(msk) for msk in raw_masks]
-        run: List[Tuple[int, int]] = []
 
+        def _is_pure_quarter(row: List[str]) -> bool:
+            has_q = any(row[s] == "1" for s in (0, 4, 8, 12))
+            has_8 = any(row[s] == "1" for s in (2, 6, 10, 14))
+            return has_q and not has_8
+
+        # Pass 1: Anti-metronome guarantee (no >2 consecutive active pure-quarter measures)
+        consec_q = 0
+        for m in range(num_measures):
+            row = grid_arr[m]
+            if not any(ch == "1" for ch in row):
+                consec_q = 0
+                continue
+            if _is_pure_quarter(row):
+                consec_q += 1
+                if consec_q >= 3:
+                    om = oni_masks[m]
+                    cands: List[Tuple[float, int]] = []
+                    for s in (2, 6, 10, 14):
+                        sig_val = float(signals[m * subdivisions + s])
+                        oni_has = (
+                            om[s] == "1"
+                            or om[s - 1] == "1"
+                            or (s + 1 < 16 and om[s + 1] == "1")
+                        )
+                        if oni_has or sig_val >= 0.15:
+                            cands.append((sig_val + (0.25 if oni_has else 0.0), s))
+                    if cands:
+                        cands.sort(reverse=True)
+                        best_s = cands[0][1]
+                        row[best_s] = "1"
+                        # Keep breathing room: drop a weak quarter beat (4 or 12) so promoted bar stays crisp (<=3-note run)
+                        drop_q = 12 if best_s in (2, 6) else 4
+                        if row.count("1") >= 4 and row[drop_q] == "1":
+                            row[drop_q] = "0"
+                        consec_q = 0
+            else:
+                consec_q = 0
+
+        # Pass 2: Cross-measure 8th-note cluster cap (max 3 in Verse, max 4 in Go-Go)
+        run: List[Tuple[int, int]] = []
         for m in range(num_measures):
             limit = preset.max_gogo_cluster_len if (m in gogo_measure_set) else preset.max_cluster_len
             for s in (0, 2, 4, 6, 8, 10, 12, 14):
                 if grid_arr[m][s] == "1":
                     run.append((m, s))
                     while len(run) > limit:
-                        # Prefer dropping the weakest off-beat inside run[1 : limit + 1] so prefix length <= limit
                         window_hi = min(len(run), limit + 1)
                         offbeat_idxs = [k for k in range(1, window_hi) if run[k][1] in (2, 6, 10, 14)]
-                        if not offbeat_idxs:
-                            offbeat_idxs = [k for k in range(1, window_hi) if run[k][1] in (4, 12)]
-                        if not offbeat_idxs:
-                            offbeat_idxs = [window_hi - 1]
+                        # Avoid dropping the ONLY off-beat of a measure if another safe slot exists in the window
+                        safe_offbeats = [
+                            k
+                            for k in offbeat_idxs
+                            if sum(1 for os in (2, 6, 10, 14) if grid_arr[run[k][0]][os] == "1") > 1
+                        ]
+                        pick_pool = safe_offbeats or offbeat_idxs
+                        if not pick_pool:
+                            pick_pool = [k for k in range(1, window_hi) if run[k][1] in (4, 12)]
+                        if not pick_pool:
+                            pick_pool = [window_hi - 1]
                         drop_k = min(
-                            offbeat_idxs,
+                            pick_pool,
                             key=lambda k: float(signals[run[k][0] * subdivisions + run[k][1]]),
                         )
                         dm, ds = run[drop_k]
@@ -1281,7 +1457,7 @@ def _reduce_oni_masks_hierarchically(
     }[preset.name]
 
     # Binary search keep_thresh so hierarchical reduction hits each difficulty's target density smoothly!
-    lo_k, hi_k = 0.0, 1.40
+    lo_k, hi_k = 0.0, (1.80 if preset.name == "Normal" else 1.40)
     best_reduced = list(oni_masks)
     best_err = float("inf")
 
@@ -1289,13 +1465,29 @@ def _reduce_oni_masks_hierarchically(
         mid_k = 0.5 * (lo_k + hi_k)
         cand: List[str] = []
         active_m = 0
+        recent_normal_halves: List[str] = []
         for m in range(num_measures):
             om = oni_masks[m]
             if om == "0" * subdivisions:
                 cand.append(om)
+                recent_normal_halves.extend(["00000000", "00000000"])
                 continue
             m_sig = signals[m * subdivisions : (m + 1) * subdivisions]
-            rm = reducer(om, m_sig, m in gogo_measure_set, mid_k)
+            if preset.name == "Normal":
+                rm = _reduce_measure_normal(
+                    om,
+                    m_sig,
+                    m in gogo_measure_set,
+                    mid_k,
+                    is_turnaround=(m % 4 == 3),
+                    recent_halves=recent_normal_halves,
+                )
+            elif preset.name == "Hard":
+                rm = _reduce_measure_hard(
+                    om, m_sig, m in gogo_measure_set, mid_k, is_climax=(m % 8 == 7)
+                )
+            else:
+                rm = reducer(om, m_sig, m in gogo_measure_set, mid_k)
             cand.append(rm)
             active_m += 1
         if preset.name == "Normal":
@@ -1420,23 +1612,23 @@ def _compute_dynamic_level(
     switch_rate = switches / float(max(1, total_notes - 1))
     sixteenth_ratio = odd16_count / float(max(1, total_notes))
 
-    # Composite difficulty index calibrated against 360 official Namco charts:
-    # ~1.1 NPS Easy -> Lv 3 | ~1.9 NPS Normal -> Lv 5 | ~3.2 NPS Hard -> Lv 6 | ~4.5 NPS Oni -> Lv 7-8 | ~7+ NPS -> Lv 10
+    # Composite difficulty index calibrated against official Nijiiro / Namco star ratings:
+    # ~1.2 NPS Easy -> Lv 3 | ~2.2 NPS Normal -> Lv 5 | ~3.2 NPS Hard -> Lv 6 | ~4.7 NPS Oni -> Lv 7 | >=6.5-7.5 NPS Oni -> Lv 9-10
     raw_score = (
-        avg_nps * 0.92
-        + peak_nps * 0.30
-        + max(0.0, (bpm - 130.0) / 55.0)
-        + sixteenth_ratio * 2.2
-        + switch_rate * 0.85
+        avg_nps * 0.62
+        + peak_nps * 0.14
+        + float(np.clip((bpm - 135.0) / 120.0, 0.0, 0.75))
+        + sixteenth_ratio * 1.50
+        + switch_rate * 0.40
     )
 
     bands = {
-        "Easy": (1, 5, 1.2),
-        "Normal": (2, 7, 1.4),
-        "Hard": (4, 8, 1.0),
-        "Oni": (6, 10, 0.9),
+        "Easy": (1, 5, 1.5),
+        "Normal": (2, 7, 2.65),
+        "Hard": (4, 8, 2.6),
+        "Oni": (6, 10, 2.3),
     }
-    lo_lv, hi_lv, offset = bands.get(preset.name, (1, 10, 1.0))
+    lo_lv, hi_lv, offset = bands.get(preset.name, (1, 10, 1.5))
     computed = int(round(raw_score + offset))
     return int(np.clip(computed, lo_lv, hi_lv))
 
@@ -1585,7 +1777,7 @@ def _assemble_course_from_masks(
             if chosen_gid is not None:
                 group_clone_counts[chosen_gid] = group_clone_counts.get(chosen_gid, 0) + 1
 
-    # 5. Upgrade isolated QUARTER-NOTE peak accents & Go-Go downbeats to Big Don ('3') / Big Ka ('4')
+    # 5. Upgrade isolated QUARTER-NOTE peak accents, Go-Go downbeats, AND Namco climax 2/4-note phrases to Big Notes ('3'/'4')
     if config.big_note_sensitivity > 0.01:
         placed_indices = [i for i, ch in enumerate(grid) if ch in ("1", "2")]
         if placed_indices:
@@ -1604,9 +1796,64 @@ def _assemble_course_from_masks(
             local_big_impact = float("inf")
 
         gogo_start_measures = {s_m for s_m, _ in gogo_ranges}
+        gogo_end_measures = {e_m for _, e_m in gogo_ranges}
+        climax_big_measures: set[int] = set()
+
+        # 5a. Namco phrase-climax Big Note runs (e.g. 3000300030003000, 4000400030003000, 1010100030004000)
+        #     on 4th/8th-bar turnarounds, pre-chorus builds, and Go-Go climax bars (especially Normal & Oni!)
+        if use_fun_sculpting and subdivisions == 16 and config.big_note_sensitivity >= 0.25:
+            min_climax_e = 0.42 if preset.name in ("Normal", "Oni") else 0.58
+            for m in range(num_measures):
+                m_start = m * subdivisions
+                m_slice = grid[m_start : m_start + subdivisions]
+                if any(c in "5678" for c in m_slice):
+                    continue
+                m_energy = analysis.measure_energies[m] if m < len(analysis.measure_energies) else 0.5
+                is_pre_gogo = (m + 1) in gogo_start_measures
+                is_gogo_climax = (m in gogo_measure_set and (m % 4 == 3 or m in gogo_end_measures))
+                is_phrase_turn = (m % 8 == 7) or (preset.name in ("Normal", "Oni") and m % 4 == 3 and m_energy >= 0.55)
+                if not (is_pre_gogo or is_gogo_climax or is_phrase_turn):
+                    continue
+                if m_energy < min_climax_e:
+                    continue
+
+                # Collect isolated quarter-beat notes in this climax bar (no adjacent 16th/8th clutter)
+                q_isolated: List[int] = []
+                for s in (0, 4, 8, 12):
+                    idx = m_start + s
+                    if grid[idx] in ("1", "2"):
+                        l_clear = (idx == 0) or (grid[idx - 1] == "0")
+                        r_clear = (idx + 1 >= total_steps) or (grid[idx + 1] == "0")
+                        if l_clear and r_clear:
+                            q_isolated.append(idx)
+
+                # Upgrade 4-note full-bar quarter phrase (3000300040004000) or 2-note second-half accent (30004000)
+                second_half_q = [idx for idx in q_isolated if steps[idx].step_index in (8, 12)]
+                first_half_q = [idx for idx in q_isolated if steps[idx].step_index in (0, 4)]
+                has_8th_h1 = any(grid[m_start + s] in ("1", "2") for s in (2, 6))
+                has_8th_h2 = any(grid[m_start + s] in ("1", "2") for s in (10, 14))
+                upgrade_targets: List[int] = []
+                if len(q_isolated) == 4 and not has_8th_h1 and not has_8th_h2:
+                    upgrade_targets = q_isolated
+                elif len(second_half_q) == 2 and not has_8th_h2:
+                    upgrade_targets = second_half_q
+                elif len(first_half_q) == 2 and not has_8th_h1 and (is_pre_gogo or is_gogo_climax):
+                    upgrade_targets = first_half_q
+
+                if upgrade_targets:
+                    for idx in upgrade_targets:
+                        grid[idx] = "3" if grid[idx] == "1" else "4"
+                    climax_big_measures.add(m)
+
+        # 5b. Isolated peak accents & Go-Go downbeat entries across remaining bars
         last_big_idx = -16
         for idx in placed_indices:
+            if grid[idx] in ("3", "4"):
+                last_big_idx = idx
+                continue
             step = steps[idx]
+            if step.measure_index in climax_big_measures:
+                continue
             if idx - last_big_idx < 12:
                 continue
             if use_fun_sculpting and step.step_index not in (0, 4, 8, 12):

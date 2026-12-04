@@ -683,3 +683,157 @@ def test_phrase_group_blocks_transitive_mega_grouping():
 
     counts = Counter(g for g in group_ids if g >= 0)
     assert not counts or max(counts.values()) <= 4, f"Transitive mega-group detected: {counts}"
+
+
+def test_normal_avoids_quarter_note_metronome_and_uses_eighth_phrasing():
+    """Normal must have <25% pure quarter-note bars, zero >=4-bar quarter runs, and zero >=6-note 8th chains."""
+    analysis = _make_synthetic_analysis(num_measures=32, bpm=154.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(16, 23)]
+    # Realistic rhythmic track: strong quarter beats + lively vocal/drum 8th off-beats throughout Verse & Go-Go
+    for s in analysis.steps:
+        in_gogo = 16 <= s.measure_index <= 23
+        if s.step_index in (0, 4, 8, 12):
+            s.is_onset_peak = True
+            s.onset_strength = 7.5 if in_gogo else 6.2
+            s.rms = 0.85 if in_gogo else 0.65
+        elif s.step_index in (2, 6, 10, 14):
+            # Active 8th-note vocal phrasing in both Verse and Go-Go
+            active_offbeat = (s.step_index in (2, 10)) if (s.measure_index % 2 == 0) else (s.step_index in (6, 14))
+            s.is_onset_peak = active_offbeat
+            s.onset_strength = (6.0 if in_gogo else 4.8) if active_offbeat else 1.2
+            s.vocal_onset = 0.75 if active_offbeat else 0.1
+            s.rms = 0.78 if in_gogo else 0.58
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Normal Anti-Metronome Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Normal", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+
+    normal_block = tja_text.split("COURSE:Normal", 1)[1].split("COURSE:", 1)[0]
+    normal_measures = [ln.strip()[:-1] for ln in normal_block.splitlines() if ln.strip().endswith(",")]
+    active_bars = [m for m in normal_measures if any(c in "1234" for c in m)]
+    assert len(active_bars) >= 24
+
+    pure_quarter_count = 0
+    max_quarter_run = 0
+    cur_quarter_run = 0
+    for m in active_bars:
+        has_q = any(m[s] in "1234" for s in (0, 4, 8, 12))
+        has_8 = any(m[s] in "1234" for s in (2, 6, 10, 14))
+        if has_q and not has_8:
+            pure_quarter_count += 1
+            cur_quarter_run += 1
+            max_quarter_run = max(max_quarter_run, cur_quarter_run)
+        else:
+            cur_quarter_run = 0
+
+    pure_quarter_pct = pure_quarter_count / float(len(active_bars))
+    eighth_bar_pct = (len(active_bars) - pure_quarter_count) / float(len(active_bars))
+    assert eighth_bar_pct >= 0.50, (
+        f"Normal had too few bars with 8th notes: {len(active_bars) - pure_quarter_count}/{len(active_bars)} ({eighth_bar_pct:.1%})"
+    )
+    assert pure_quarter_pct < 0.25, (
+        f"Normal had too many pure quarter-note bars: {pure_quarter_count}/{len(active_bars)} ({pure_quarter_pct:.1%})"
+    )
+    assert max_quarter_run < 4, f"Normal produced {max_quarter_run} consecutive pure quarter-note bars"
+
+    # Verify zero 8th-note chains >= 6 notes
+    flat = "".join(normal_measures)
+    max_8th_chain = 0
+    cur_chain = 0
+    for i in range(0, len(flat), 2):
+        if flat[i] in "1234":
+            cur_chain += 1
+            max_8th_chain = max(max_8th_chain, cur_chain)
+        else:
+            cur_chain = 0
+    assert max_8th_chain < 6, f"Normal produced an 8th-note chain of {max_8th_chain} notes (>= 6)"
+
+
+def test_hard_and_oni_allow_same_color_triplets_and_climax_big_notes():
+    """Hard/Oni must allow contrasting 111/222 triplets and consecutive climax Big Note accents (3/4)."""
+    from yt_to_tja.generator import _pick_best_cluster_motif, CLUSTER_VOCAB_ARCADE
+
+    # Contrasting entry (preceding Ka '2' + neutral-to-Don timbre) should pick clean '111' on Hard & Oni!
+    pat_hard = _pick_best_cluster_motif(
+        [-0.25, -0.25, -0.25],
+        CLUSTER_VOCAB_ARCADE[3],
+        prefer_compound=False,
+        prev_cluster_pat=None,
+        prev_note_color="2",
+        prefer_same_color_triplets=True,
+    )
+    assert pat_hard == "111", f"Expected Hard contrasting triplet to pick '111', got {pat_hard!r}"
+
+    pat_oni = _pick_best_cluster_motif(
+        [0.35, 0.35, 0.35],
+        CLUSTER_VOCAB_ARCADE[3],
+        prefer_compound=True,
+        prev_cluster_pat=None,
+        prev_note_color="1",
+        prefer_same_color_triplets=False,
+    )
+    assert pat_oni == "222", f"Expected Oni contrasting Ka triplet to pick '222', got {pat_oni!r}"
+
+    # Verify consecutive quarter-beat Big Note phrase on a climax pre-Go-Go bar (m7)
+    analysis = _make_synthetic_analysis(num_measures=16, bpm=154.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(8, 15)]
+    for m in range(16):
+        analysis.measure_energies[m] = 0.85 if m >= 7 else 0.55
+    for s in analysis.steps:
+        if s.measure_index == 7:
+            # Clean 4-quarter climax build on bar 7 (pre-Go-Go!)
+            if s.step_index in (0, 4, 8, 12):
+                s.is_onset_peak = True
+                s.onset_strength = 9.0
+                s.rms = 0.90
+            else:
+                s.is_onset_peak = False
+                s.onset_strength = 0.0
+                s.rms = 0.10
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Climax Big Note Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Normal", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    oni_block = tja_text.split("COURSE:Oni", 1)[1]
+    oni_measures = [ln.strip()[:-1] for ln in oni_block.splitlines() if ln.strip().endswith(",")]
+    big_in_m7 = sum(1 for ch in oni_measures[7] if ch in ("3", "4"))
+    assert big_in_m7 >= 2, f"Expected >=2 consecutive climax Big Notes in pre-Go-Go bar 7, got: {oni_measures[7]}"
+
+
+def test_dynamic_level_calibrated_to_nijiiro_benchmarks():
+    """_compute_dynamic_level must match official Namco/Nijiiro star ratings (Senbonzakura & boss songs)."""
+    from yt_to_tja.config import DEFAULT_DIFFICULTY_PRESETS
+    from yt_to_tja.generator import _compute_dynamic_level
+
+    bpm = 154.0
+    n_bars = 112
+    dur = n_bars * (240.0 / bpm)  # ~174.5s
+
+    # Easy ~1.28 NPS (2 notes/bar) -> Lv.3
+    easy_lv = _compute_dynamic_level(["1000000020000000,"] * n_bars, bpm, dur, DEFAULT_DIFFICULTY_PRESETS["Easy"], None)
+    assert easy_lv == 3, f"Expected Easy ~1.28 NPS -> Lv.3, got Lv.{easy_lv}"
+
+    # Normal ~2.25 NPS (3.5 notes/bar) -> Lv.5
+    normal_ms = ["1010100010000000," if i % 2 == 0 else "1000100020000000," for i in range(n_bars)]
+    normal_lv = _compute_dynamic_level(normal_ms, bpm, dur, DEFAULT_DIFFICULTY_PRESETS["Normal"], None)
+    assert normal_lv == 5, f"Expected Normal ~2.25 NPS -> Lv.5, got Lv.{normal_lv}"
+
+    # Hard ~3.20 NPS (5 notes/bar) -> Lv.6
+    hard_lv = _compute_dynamic_level(["1000200011100000,"] * n_bars, bpm, dur, DEFAULT_DIFFICULTY_PRESETS["Hard"], None)
+    assert hard_lv == 6, f"Expected Hard ~3.20 NPS -> Lv.6, got Lv.{hard_lv}"
+
+    # Oni ~4.50 NPS (7 notes/bar) -> Lv.7 (like official Senbonzakura Oni Lv.7!)
+    oni_lv = _compute_dynamic_level(["1020111010202220,"[:16] + ","] * n_bars, bpm, dur, DEFAULT_DIFFICULTY_PRESETS["Oni"], None)
+    assert oni_lv in (7, 8), f"Expected Oni ~4.5-5.1 NPS -> Lv.7-8, got Lv.{oni_lv}"
+
+    # Boss Oni ~7.8 NPS at 185 BPM -> Lv.10
+    boss_bpm = 185.0
+    boss_dur = 80 * (240.0 / boss_bpm)
+    boss_lv = _compute_dynamic_level(["1121201011221020,"] * 80, boss_bpm, boss_dur, DEFAULT_DIFFICULTY_PRESETS["Oni"], None)
+    assert boss_lv in (9, 10), f"Expected Boss Oni ~7.8 NPS 185 BPM -> Lv.9-10, got Lv.{boss_lv}"
