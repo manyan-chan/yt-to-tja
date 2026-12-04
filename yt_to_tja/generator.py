@@ -738,9 +738,17 @@ def _optimize_colors_viterbi_and_motifs(
                                 break
 
                         chunk_scores = [ka_scores[idx] for idx in chunk_indices]
+                        # On Hard, restrict 2/3-note 16th bursts strictly to clean same-color DDD/KKK (111/222)
+                        # matching Official Namco Hard readability (reserving 112/221/122 compounds for Oni)!
+                        if preset.name == "Hard" and chunk_len == 3:
+                            chunk_vocab: Tuple[str, ...] = ("111", "222")
+                        elif preset.name == "Hard" and chunk_len == 2:
+                            chunk_vocab = ("11", "22")
+                        else:
+                            chunk_vocab = CLUSTER_VOCAB_ARCADE[chunk_len]
                         pattern = _pick_best_cluster_motif(
                             chunk_scores,
-                            CLUSTER_VOCAB_ARCADE[chunk_len],
+                            chunk_vocab,
                             prefer_compound=(preset.name == "Oni"),
                             prev_cluster_pat=prev_pat_by_len.get(chunk_len),
                             prev_note_color=prev_note_col,
@@ -1207,12 +1215,20 @@ def _reduce_oni_masks_hierarchically(
     ) * sens_mult * style_mult
 
     def _reduce_measure_hard(
-        mask: str, m_sig: np.ndarray, in_gogo: bool, keep_thresh: float, is_climax: bool = False
+        mask: str, m_sig: np.ndarray, in_gogo: bool, keep_thresh: float
     ) -> str:
-        # Clearly separate Hard (~3.2 NPS, crisp 3-note 111/222 triplets) from Oni (~4.6 NPS, 5/7-note compounds)!
-        # Reserve rare 5-note bursts on Hard strictly for 8-bar Go-Go climaxes; prune all other runs to <= 3 notes.
+        """Smoothly paced Namco Hard reduction (max 1 clean 3-note 16th triplet per bar + lively 8th groove).
+
+        Avoids BOTH failure modes:
+          - Never starves Verse into a quarter-note metronome (calibrated separately from Go-Go).
+          - Never explodes Go-Go into back-to-back multi-triplet Oni streams (strictly <=1 triplet/bar, len <=3,
+            with step 15 cleared so 16th clusters never slam across measure boundaries).
+        """
         arr = list(mask)
-        max_cluster = 5 if (in_gogo and is_climax) else 3
+        # Never allow a 16th note on step 15 to slam directly into the next measure's downbeat on Hard
+        arr[15] = "0"
+
+        # 1. Prune any contiguous 16th run > 3 down to <= 3 notes (protecting beats 0 & 8)
         i = 0
         while i < 16:
             if arr[i] == "1":
@@ -1220,8 +1236,8 @@ def _reduce_oni_masks_hierarchically(
                 while j < 16 and arr[j] == "1":
                     j += 1
                 run_len = j - i
-                if run_len > max_cluster:
-                    drop_pos = i + max_cluster
+                if run_len > 3:
+                    drop_pos = i + 3
                     if drop_pos in (0, 8) and drop_pos - 1 > i:
                         drop_pos -= 1
                     arr[drop_pos] = "0"
@@ -1229,29 +1245,109 @@ def _reduce_oni_masks_hierarchically(
             else:
                 i += 1
 
-        # Protect clean 3-note triplets in Go-Go Time while trimming extra odd 16ths in Verse
+        # 2. Identify all 16th-note clusters (contiguous runs containing an odd 16th)
+        #    Keep AT MOST ONE clean 3-note triplet per bar (highest odd-16th signal above threshold);
+        #    reduce all other 16th clusters in the bar cleanly to 8th notes!
+        sixteenth_runs: List[Tuple[float, int, int]] = []
+        i = 0
+        while i < 16:
+            if arr[i] == "1":
+                j = i
+                while j < 16 and arr[j] == "1":
+                    j += 1
+                odd_slots = [s for s in range(i, j) if s % 2 == 1]
+                if odd_slots:
+                    best_odd = max(float(m_sig[s]) for s in odd_slots)
+                    sixteenth_runs.append((best_odd, i, j))
+                i = j
+            else:
+                i += 1
+
+        kept_triplet_slots: set[int] = set()
+        odd_thresh = keep_thresh * (0.76 if in_gogo else 0.80)
+        # Prefer clean 3-note triplets (len == 3) starting on an even beat (0, 2, 4, 6, 8, 10, 12)
+        eligible_triplets = [
+            (score + (0.15 if (end - start == 3 and start % 2 == 0) else 0.0), score, start, end)
+            for score, start, end in sixteenth_runs
+            if (end - start == 3) and score >= odd_thresh
+        ]
+        if eligible_triplets:
+            eligible_triplets.sort(reverse=True)
+            _, _, k_start, k_end = eligible_triplets[0]
+            kept_triplet_slots = set(range(k_start, k_end))
+
+        # Drop all odd 16ths outside the single kept triplet so remaining clusters become crisp 8th notes
         for s in (1, 3, 5, 7, 9, 11, 13, 15):
-            if arr[s] == "1":
-                is_clean_triplet = (s > 0 and arr[s - 1] == "1") and (s < 15 and arr[s + 1] == "1")
-                if in_gogo and is_clean_triplet:
-                    continue
-                eff_thresh = keep_thresh * (0.60 if in_gogo else 0.85)
-                if float(m_sig[s]) < eff_thresh:
+            if arr[s] == "1" and s not in kept_triplet_slots:
+                arr[s] = "0"
+
+        # 3. Balance off-beat 8ths and weak quarter beats (4, 12) cleanly without starving 8ths!
+        #    Give trailing half-bar off-beats (6, 14) a slightly higher threshold so Hard naturally breathes
+        #    at phrase ends (e.g. 10101110 10101000) instead of solid 8-note walls or all-or-nothing drops.
+        for s in (2, 6, 10, 14):
+            if arr[s] == "1" and s not in kept_triplet_slots:
+                metric_bump = 0.14 if s in (6, 14) else 0.0
+                if float(m_sig[s]) < keep_thresh * 0.85 + metric_bump:
                     arr[s] = "0"
-        # Clean up any accidental isolated odd 16th created by trimming
+        for s in (4, 12):
+            if arr[s] == "1" and s not in kept_triplet_slots:
+                half_start = 0 if s < 8 else 8
+                has_8th_in_half = any(arr[half_start + o] == "1" for o in (2, 6))
+                if has_8th_in_half and float(m_sig[s]) < keep_thresh * 0.70:
+                    arr[s] = "0"
+
+        # Protect downbeat if Oni had it
+        if mask[0] == "1":
+            arr[0] = "1"
+
+        # Clean up any accidental isolated odd 16th
         for s in (1, 3, 5, 7, 9, 11, 13, 15):
             if arr[s] == "1":
                 left_on = (s > 0 and arr[s - 1] == "1")
                 right_on = (s < 15 and arr[s + 1] == "1")
                 if not left_on and not right_on:
                     arr[s] = "0"
-        for s in (2, 6, 10, 14):
-            if arr[s] == "1" and float(m_sig[s]) < keep_thresh * 0.72:
-                l16 = (s > 0 and arr[s - 1] == "1")
-                r16 = (s < 15 and arr[s + 1] == "1")
-                if not l16 and not r16:
-                    arr[s] = "0"
+
         return "".join(arr)
+
+    def _enforce_hard_anti_metronome(raw_masks: List[str]) -> List[str]:
+        """Guarantee Hard never falls into >2 consecutive pure quarter-note metronome bars."""
+        if preset.name != "Hard" or subdivisions != 16:
+            return raw_masks
+        grid_arr = [list(msk) for msk in raw_masks]
+        consec_q = 0
+        for m in range(num_measures):
+            row = grid_arr[m]
+            if not any(ch == "1" for ch in row):
+                consec_q = 0
+                continue
+            has_q = any(row[s] == "1" for s in (0, 4, 8, 12))
+            has_sub = any(row[s] == "1" for s in (1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15))
+            if has_q and not has_sub:
+                consec_q += 1
+                if consec_q >= 3:
+                    om = oni_masks[m]
+                    cands: List[Tuple[float, int]] = []
+                    for s in (2, 6, 10, 14):
+                        sig_val = float(signals[m * subdivisions + s])
+                        oni_has = (
+                            om[s] == "1"
+                            or om[s - 1] == "1"
+                            or (s + 1 < 16 and om[s + 1] == "1")
+                        )
+                        if oni_has or sig_val >= 0.35:
+                            cands.append((sig_val + (0.25 if oni_has else 0.0), s))
+                    if cands:
+                        cands.sort(reverse=True)
+                        best_s = cands[0][1]
+                        row[best_s] = "1"
+                        drop_q = 12 if best_s in (2, 6) else 4
+                        if row.count("1") >= 5 and row[drop_q] == "1":
+                            row[drop_q] = "0"
+                        consec_q = 0
+            else:
+                consec_q = 0
+        return ["".join(row) for row in grid_arr]
 
     def _fit_normal_half_template(
         oni_half: str,
@@ -1314,7 +1410,7 @@ def _reduce_oni_masks_hierarchically(
                 if mask[j] == "1":
                     score += sig - keep_thresh
                     if not oni_active:
-                        score -= 0.55
+                        score -= 0.95
                     if raw_sig < 0.12:
                         score -= 0.45
                 else:
@@ -1403,7 +1499,7 @@ def _reduce_oni_masks_hierarchically(
                             or om[s - 1] == "1"
                             or (s + 1 < 16 and om[s + 1] == "1")
                         )
-                        if oni_has or sig_val >= 0.15:
+                        if oni_has or sig_val >= 0.35:
                             cands.append((sig_val + (0.25 if oni_has else 0.0), s))
                     if cands:
                         cands.sort(reverse=True)
@@ -1450,6 +1546,50 @@ def _reduce_oni_masks_hierarchically(
 
         return ["".join(row) for row in grid_arr]
 
+    # For Hard: calibrate Verse and Go-Go thresholds INDEPENDENTLY so Go-Go never spikes to Oni chaos
+    # and never starves Verse into a quarter-note metronome!
+    if preset.name == "Hard":
+        target_v = preset.target_verse_npm * sens_mult * style_mult
+        target_g = preset.target_gogo_npm * sens_mult * style_mult
+
+        def _fit_hard_subset(is_gogo_target: bool, target_sub_npm: float) -> Dict[int, str]:
+            lo_s, hi_s = 0.0, 2.40
+            best_map: Dict[int, str] = {}
+            best_s_err = float("inf")
+            sub_indices = [
+                m
+                for m in range(num_measures)
+                if oni_masks[m] != "0" * subdivisions and ((m in gogo_measure_set) == is_gogo_target)
+            ]
+            if not sub_indices:
+                return best_map
+            for _ in range(10):
+                mid_s = 0.5 * (lo_s + hi_s)
+                cur_map: Dict[int, str] = {}
+                tot_n = 0
+                for m in sub_indices:
+                    m_sig = signals[m * subdivisions : (m + 1) * subdivisions]
+                    rm = _reduce_measure_hard(oni_masks[m], m_sig, is_gogo_target, mid_s)
+                    cur_map[m] = rm
+                    tot_n += rm.count("1")
+                npm_s = tot_n / float(len(sub_indices))
+                err_s = abs(npm_s - target_sub_npm)
+                if err_s < best_s_err:
+                    best_s_err = err_s
+                    best_map = cur_map
+                if npm_s > target_sub_npm:
+                    lo_s = mid_s
+                else:
+                    hi_s = mid_s
+            return best_map
+
+        verse_map = _fit_hard_subset(False, target_v)
+        gogo_map = _fit_hard_subset(True, target_g)
+        merged = [
+            gogo_map.get(m, verse_map.get(m, oni_masks[m])) for m in range(num_measures)
+        ]
+        return _enforce_hard_anti_metronome(merged)
+
     reducer = {
         "Hard": _reduce_measure_hard,
         "Normal": _reduce_measure_normal,
@@ -1481,10 +1621,6 @@ def _reduce_oni_masks_hierarchically(
                     mid_k,
                     is_turnaround=(m % 4 == 3),
                     recent_halves=recent_normal_halves,
-                )
-            elif preset.name == "Hard":
-                rm = _reduce_measure_hard(
-                    om, m_sig, m in gogo_measure_set, mid_k, is_climax=(m % 8 == 7)
                 )
             else:
                 rm = reducer(om, m_sig, m in gogo_measure_set, mid_k)

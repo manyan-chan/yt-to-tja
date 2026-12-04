@@ -837,3 +837,73 @@ def test_dynamic_level_calibrated_to_nijiiro_benchmarks():
     boss_dur = 80 * (240.0 / boss_bpm)
     boss_lv = _compute_dynamic_level(["1121201011221020,"] * 80, boss_bpm, boss_dur, DEFAULT_DIFFICULTY_PRESETS["Oni"], None)
     assert boss_lv in (9, 10), f"Expected Boss Oni ~7.8 NPS 185 BPM -> Lv.9-10, got Lv.{boss_lv}"
+
+
+def test_hard_smooth_pacing_no_metronome_and_clean_same_color_triplets():
+    """Hard must pace smoothly across Verse & Go-Go (no metronome Verse + sudden multi-triplet Go-Go cliff!)."""
+    analysis = _make_synthetic_analysis(num_measures=32, bpm=154.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(16, 23)]
+    for s in analysis.steps:
+        in_gogo = 16 <= s.measure_index <= 23
+        if s.step_index in (0, 4, 8, 12):
+            s.is_onset_peak = True
+            s.onset_strength = 8.0 if in_gogo else 6.0
+            s.rms = 0.88 if in_gogo else 0.62
+        elif s.step_index in (2, 6, 10, 14):
+            s.is_onset_peak = True
+            s.onset_strength = 6.8 if in_gogo else 4.8
+            s.rms = 0.80 if in_gogo else 0.56
+        elif s.step_index in (1, 5, 9, 13):
+            # Strong odd-16ths in Go-Go (would tempt 2+ clusters/bar) and moderate in Verse
+            s.is_onset_peak = in_gogo or (s.measure_index % 4 == 3)
+            s.onset_strength = 6.2 if in_gogo else (3.6 if s.measure_index % 4 == 3 else 1.8)
+            s.rms = 0.78 if in_gogo else 0.50
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Hard Smooth Pacing Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Hard", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+
+    hard_block = tja_text.split("COURSE:Hard", 1)[1].split("COURSE:", 1)[0]
+    hard_measures = [ln.strip()[:-1] for ln in hard_block.splitlines() if ln.strip().endswith(",")]
+    active = [m for m in hard_measures if len(m) == 16 and any(c in "1234" for c in m)]
+
+    # 1. No quarter-note metronome (>2 consecutive quarter-only bars)
+    max_q_run = cur_q = 0
+    for m in active:
+        has_q = any(m[s] in "1234" for s in (0, 4, 8, 12))
+        has_sub = any(m[s] in "1234" for s in (1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15))
+        if has_q and not has_sub:
+            cur_q += 1
+            max_q_run = max(max_q_run, cur_q)
+        else:
+            cur_q = 0
+    assert max_q_run < 4, f"Hard fell into a {max_q_run}-bar quarter-note metronome"
+
+    # 2. Smooth pacing between Verse & Go-Go (no massive spike!)
+    verse_npm = sum(sum(1 for c in hard_measures[m] if c in "1234") for m in range(16)) / 16.0
+    gogo_npm = sum(sum(1 for c in hard_measures[m] if c in "1234") for m in range(16, 24)) / 8.0
+    assert gogo_npm - verse_npm <= 2.6, f"Hard difficulty cliff too steep: Verse={verse_npm:.2f}, GoGo={gogo_npm:.2f}"
+    assert gogo_npm <= 7.5, f"Hard Go-Go spiked too dense: {gogo_npm:.2f} notes/bar"
+
+    # 3. At most 1 16th-note cluster per bar, max cluster length <= 3, and all 3-note triplets are same-color (111/222)!
+    for m_idx, m in enumerate(hard_measures[:32]):
+        clusters = []
+        cur = []
+        for s_idx, ch in enumerate(m):
+            if ch in "1234":
+                cur.append((s_idx, "1" if ch in "13" else "2"))
+            else:
+                if len(cur) >= 2:
+                    clusters.append(cur)
+                cur = []
+        if len(cur) >= 2:
+            clusters.append(cur)
+        assert len(clusters) <= 1, f"Hard bar {m_idx} had {len(clusters)} 16th clusters (> 1): {m}"
+        for cl in clusters:
+            assert len(cl) <= 3, f"Hard bar {m_idx} had a {len(cl)}-note 16th cluster (> 3): {m}"
+            if len(cl) == 3:
+                cols = "".join(c for _, c in cl)
+                assert cols in ("111", "222"), f"Hard bar {m_idx} used compound triplet {cols!r} instead of 111/222: {m}"

@@ -106,7 +106,7 @@ DEFAULT_DIFFICULTY_PRESETS: Dict[str, DifficultyPreset] = {
         score_init=600,
         score_diff=180,
         target_don_ratio=0.60,
-        target_verse_npm=4.8,
+        target_verse_npm=5.2,
         target_gogo_npm=6.4,
         balloon_hps=8.5,
     ),
