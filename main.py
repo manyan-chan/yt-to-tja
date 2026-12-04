@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from yt_to_tja.config import CHART_STYLES, ChartConfig, DIFFICULTY_ORDER
+from yt_to_tja.config import CHART_STYLES, ChartConfig, DIFFICULTY_ORDER, STEM_MODES
 from yt_to_tja.pipeline import run_pipeline
 from yt_to_tja.utils import DependencyError, format_tja_offset
 
@@ -54,6 +54,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=list(CHART_STYLES),
         default="Arcade Fun",
         help="Charting style: 'Arcade Fun' (readable Namco-style motifs + breathing room), 'Stream Heavy', or 'Strict Spectral' (default: 'Arcade Fun').",
+    )
+    parser.add_argument(
+        "--stem-mode",
+        type=str,
+        choices=list(STEM_MODES),
+        default="demucs",
+        help="Stem separation mode: 'demucs' (High Quality 4-stem vocals/drums/bass/other with HPSS fallback) or 'fast' (HPSS CPU-only) (default: 'demucs').",
     )
     parser.add_argument(
         "--no-gogo",
@@ -140,6 +147,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     config = ChartConfig(
         difficulties=list(args.difficulties),
         chart_style=args.style,
+        stem_mode=args.stem_mode,
         enable_gogo_time=not args.no_gogo,
         sensitivity=max(0.0, min(1.0, args.sensitivity)),
         big_note_sensitivity=max(0.0, min(1.0, args.big_note_sensitivity)),
@@ -173,6 +181,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"  Title:       {result.metadata.title}")
     print(f"  Artist:      {result.metadata.artist}")
     print(f"  Style:       {config.chart_style} (Go-Go Time: {'ON' if config.enable_gogo_time else 'OFF'})")
+    print(f"  Stems:       {result.analysis.stem_backend.upper()} (requested: {config.stem_mode})")
     print(f"  Duration:    {result.analysis.duration_sec:.2f}s")
     print(f"  BPM:         {result.analysis.bpm:.2f}")
     print(f"  First Beat:  {result.analysis.first_beat_sec:.3f}s")

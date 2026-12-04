@@ -112,6 +112,7 @@ def test_end_to_end_pipeline_audio_format_timing_and_tja(tmp_path: Path):
     config = ChartConfig(
         difficulties=["Easy", "Normal", "Hard", "Oni"],
         chart_style="Arcade Fun",
+        stem_mode="fast",
         enable_gogo_time=True,
         sensitivity=0.55,
         big_note_sensitivity=0.60,
@@ -195,6 +196,8 @@ def test_cli_entrypoint_end_to_end(tmp_path: Path):
             "Oni",
             "--style",
             "Arcade Fun",
+            "--stem-mode",
+            "fast",
         ]
     )
     assert exit_code == 0

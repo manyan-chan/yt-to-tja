@@ -103,6 +103,7 @@ def _convert_handler(
     local_audio: Optional[str],
     difficulties: List[str],
     chart_style: str,
+    stem_mode_label: str,
     enable_gogo: bool,
     sensitivity: float,
     big_note_sensitivity: float,
@@ -131,9 +132,11 @@ def _convert_handler(
     if bpm_override is not None and float(bpm_override) > 0:
         parsed_bpm = float(bpm_override)
 
+    stem_mode = "fast" if "Fast" in (stem_mode_label or "") else "demucs"
     config = ChartConfig(
         difficulties=list(difficulties),
         chart_style=chart_style,
+        stem_mode=stem_mode,
         enable_gogo_time=bool(enable_gogo),
         sensitivity=float(sensitivity),
         big_note_sensitivity=float(big_note_sensitivity),
@@ -281,6 +284,12 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                         label="Charting Style (Fun Factor)",
                         info="Arcade Fun crafts readable DDK/KKD/DDKK clusters, chorus Go-Go Time & breathing rests.",
                     )
+                    stem_mode_radio = gr.Radio(
+                        choices=["High Quality (Demucs)", "Fast (HPSS CPU-only)"],
+                        value="High Quality (Demucs)",
+                        label="Stem Separation Mode",
+                        info="Demucs isolates vocals & drums for singing-accurate charting; Fast uses CPU HPSS.",
+                    )
                     enable_gogo = gr.Checkbox(
                         value=True,
                         label="Auto Go-Go Time (#GOGOSTART)",
@@ -398,6 +407,7 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                 local_audio,
                 difficulties,
                 chart_style,
+                stem_mode_radio,
                 enable_gogo,
                 sensitivity,
                 big_note_sensitivity,

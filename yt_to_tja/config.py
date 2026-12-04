@@ -9,6 +9,11 @@ from typing import Dict, List, Optional, Tuple
 
 DIFFICULTY_ORDER = ("Easy", "Normal", "Hard", "Oni")
 
+STEM_MODES = (
+    "demucs",  # High Quality: Demucs (htdemucs) 4-stem separation (vocals, drums, bass, other) with HPSS fallback
+    "fast",    # Fast / CPU-only: librosa STFT HPSS harmonic-percussive separation
+)
+
 CHART_STYLES = (
     "Arcade Fun",       # Namco/OpenTaiko-inspired readable patterns, phrasing, Go-Go Time, breathing room
     "Stream Heavy",     # Higher 16th-note burst density and lively Oni-style streams
@@ -41,6 +46,13 @@ class DifficultyPreset:
     # Standard OpenTaiko / TJAPlayer3 scoring defaults
     score_init: int
     score_diff: int
+    # Empirical official Namco Don proportion target (Easy ~78%, Normal ~72%, Hard ~63%, Oni ~57%)
+    target_don_ratio: float = 0.62
+    # Target notes per active measure (Verse -> Go-Go)
+    target_verse_npm: float = 4.0
+    target_gogo_npm: float = 5.5
+    # Balloon hits per second when generating balloons (7...8)
+    balloon_hps: float = 6.0
 
 
 DEFAULT_DIFFICULTY_PRESETS: Dict[str, DifficultyPreset] = {
@@ -49,42 +61,54 @@ DEFAULT_DIFFICULTY_PRESETS: Dict[str, DifficultyPreset] = {
         default_level=3,
         allowed_steps=(0, 4, 8, 12),
         min_step_gap=4,
-        onset_percentile=70.0,
-        big_note_percentile=92.0,
+        onset_percentile=68.0,
+        big_note_percentile=84.0,
         min_roll_steps=8,
         roll_cooldown_steps=48,
         max_cluster_len=2,
         max_gogo_cluster_len=3,
         score_init=400,
         score_diff=120,
+        target_don_ratio=0.78,
+        target_verse_npm=2.0,
+        target_gogo_npm=2.8,
+        balloon_hps=4.0,
     ),
     "Normal": DifficultyPreset(
         name="Normal",
         default_level=5,
         allowed_steps=(0, 2, 4, 6, 8, 10, 12, 14),
         min_step_gap=2,
-        onset_percentile=58.0,
-        big_note_percentile=90.0,
+        onset_percentile=56.0,
+        big_note_percentile=85.0,
         min_roll_steps=8,
-        roll_cooldown_steps=40,
+        roll_cooldown_steps=44,
         max_cluster_len=3,
         max_gogo_cluster_len=4,
         score_init=500,
         score_diff=150,
+        target_don_ratio=0.72,
+        target_verse_npm=3.2,
+        target_gogo_npm=4.2,
+        balloon_hps=5.5,
     ),
     "Hard": DifficultyPreset(
         name="Hard",
         default_level=6,
         allowed_steps=tuple(range(16)),
         min_step_gap=1,
-        onset_percentile=48.0,
-        big_note_percentile=88.0,
-        min_roll_steps=6,
-        roll_cooldown_steps=32,
+        onset_percentile=46.0,
+        big_note_percentile=85.0,
+        min_roll_steps=8,
+        roll_cooldown_steps=40,
         max_cluster_len=3,
         max_gogo_cluster_len=5,
         score_init=600,
         score_diff=180,
+        target_don_ratio=0.60,
+        target_verse_npm=5.6,
+        target_gogo_npm=7.8,
+        balloon_hps=8.5,
     ),
     "Oni": DifficultyPreset(
         name="Oni",
@@ -92,13 +116,17 @@ DEFAULT_DIFFICULTY_PRESETS: Dict[str, DifficultyPreset] = {
         allowed_steps=tuple(range(16)),
         min_step_gap=1,
         onset_percentile=36.0,
-        big_note_percentile=86.0,
-        min_roll_steps=6,
-        roll_cooldown_steps=28,
+        big_note_percentile=84.0,
+        min_roll_steps=8,
+        roll_cooldown_steps=36,
         max_cluster_len=5,
         max_gogo_cluster_len=8,
         score_init=700,
         score_diff=210,
+        target_don_ratio=0.56,
+        target_verse_npm=6.8,
+        target_gogo_npm=9.6,
+        balloon_hps=9.5,
     ),
 }
 
@@ -110,6 +138,8 @@ class ChartConfig:
     difficulties: List[str] = field(default_factory=lambda: list(DIFFICULTY_ORDER))
     # Charting style controlling fun-factor pattern sculpting
     chart_style: str = "Arcade Fun"
+    # Stem separation mode: "demucs" (High Quality 4-stem with HPSS fallback) or "fast" (HPSS CPU-only)
+    stem_mode: str = "demucs"
     # Enable automatic #GOGOSTART / #GOGOEND climax sections on chorus/drops
     enable_gogo_time: bool = True
     # Sensitivity from 0.0 (sparse / strict) to 1.0 (dense / sensitive); 0.5 is balanced
@@ -151,6 +181,17 @@ class GridStepFeature:
     spectral_centroid: float
     spectral_bandwidth: float
     high_low_ratio: float
+    # Optional HPSS / Demucs per-stem features (0..1 normalized)
+    perc_onset: float = 0.0
+    harm_onset: float = 0.0
+    kick_energy: float = 0.0
+    snare_energy: float = 0.0
+    melody_brightness: float = 0.5
+    vocal_onset: float = 0.0
+    vocal_rms: float = 0.0
+    vocal_pitch_jump: float = 0.0
+    other_onset: float = 0.0
+    active_layer: str = "mixed"  # "vocals", "instrumental", or "mixed"
 
 
 @dataclass
@@ -169,6 +210,22 @@ class AnalysisResult:
     # Measure-level normalized energy (0.0..1.0) and detected high-energy chorus spans [(start_m, end_m)]
     measure_energies: List[float] = field(default_factory=list)
     gogo_ranges: List[Tuple[int, int]] = field(default_factory=list)
+    # Optional mid-song #BPMCHANGE corrections {measure_index: new_bpm} for drifting live/acoustic tracks
+    measure_bpm_changes: Dict[int, float] = field(default_factory=dict)
+    # Musical phrase self-similarity: for measure m, best prior matching measure index & cosine similarity
+    measure_similar_ref: List[Optional[int]] = field(default_factory=list)
+    measure_similar_score: List[float] = field(default_factory=list)
+    # All-pairs phrase cluster IDs (e.g., Chorus 1 & Chorus 2 share the same group ID; -1 = ungrouped)
+    phrase_group_ids: List[int] = field(default_factory=list)
+    # Within-measure symmetry: cosine similarity between first half (0..7) and second half (8..15)
+    measure_half_similarity: List[float] = field(default_factory=list)
+    # Per-measure triplet detection (True when 12-step triplet grid clearly beats 16-step straight grid)
+    measure_is_triplet: List[bool] = field(default_factory=list)
+    # Optional 12-step features for measures detected as triplets: {measure_index: [12 GridStepFeature]}
+    triplet_steps: Dict[int, List[GridStepFeature]] = field(default_factory=dict)
+    # Which separation backend actually ran ("demucs" or "hpss") and per-measure active layer ("vocals"/"instrumental")
+    stem_backend: str = "hpss"
+    measure_active_layers: List[str] = field(default_factory=list)
     # Summary feature distributions used for adaptive thresholding
     median_centroid: float = 1500.0
     median_bandwidth: float = 1500.0

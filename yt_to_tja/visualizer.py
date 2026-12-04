@@ -101,23 +101,27 @@ def render_tja_visual_preview(
                 f'<line x1="{bx:.1f}" y1="24" x2="{bx:.1f}" y2="{12 + lane_height}" stroke="#2b2d3c" stroke-width="1" />'
             )
 
-    # Pass 2: Draw drumroll yellow bars underneath notes
+    # Pass 2: Draw drumroll yellow bars and balloon orange bars underneath notes
     roll_start_x = None
+    roll_is_balloon = False
     note_y = cy + 14
     for m_idx, (digits, _) in enumerate(shown):
         x0 = pad_left + m_idx * measure_width
         n_div = max(1, len(digits))
         for s_idx, ch in enumerate(digits):
             nx = x0 + (s_idx / float(n_div)) * measure_width
-            if ch in ("5", "6"):
+            if ch in ("5", "6", "7"):
                 roll_start_x = nx
+                roll_is_balloon = ch == "7"
             elif ch == "8" and roll_start_x is not None:
                 bar_w = max(8.0, nx - roll_start_x)
+                fill_color = "#ff6b35" if roll_is_balloon else "#f9c74f"
                 svg_parts.append(
                     f'<rect x="{roll_start_x:.1f}" y="{note_y - 12}" width="{bar_w:.1f}" height="24" '
-                    f'rx="12" fill="#f9c74f" stroke="#ffffff" stroke-width="2.5" />'
+                    f'rx="12" fill="{fill_color}" stroke="#ffffff" stroke-width="2.5" />'
                 )
                 roll_start_x = None
+                roll_is_balloon = False
     if roll_start_x is not None:
         end_x = pad_left + len(shown) * measure_width
         svg_parts.append(

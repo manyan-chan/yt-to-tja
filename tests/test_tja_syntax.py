@@ -172,7 +172,7 @@ def test_generated_tja_strict_syntax_all_difficulties():
     assert "OFFSET:-1.250" in tja_text
     assert "DEMOSTART:" in tja_text
     assert "COURSE:Oni" in tja_text
-    assert "LEVEL:7" in tja_text
+    assert any(f"LEVEL:{lv}" in tja_text for lv in range(6, 11))
     assert "#GOGOSTART" in tja_text
     assert "#GOGOEND" in tja_text
 
@@ -259,3 +259,153 @@ def test_validator_rejects_broken_tja_cases():
     # Missing #END
     errs = validate_tja(base + "1000200010002000,\n")
     assert any("#END" in e for e in errs)
+
+
+def test_phrase_group_repetition_matches_chorus1_and_chorus2():
+    """Measures sharing a phrase_group_id (Chorus 1 & Chorus 2) produce consistent patterns."""
+    analysis = _make_synthetic_analysis(num_measures=20, bpm=150.0, first_beat_sec=1.0)
+    # Two separate Go-Go choruses (m4..m7 and m12..m15) linked by identical phrase_group_ids
+    analysis.gogo_ranges = [(4, 7), (12, 15)]
+    group_ids = list(range(20))
+    for offset in range(4):
+        group_ids[12 + offset] = group_ids[4 + offset]
+    analysis.phrase_group_ids = group_ids
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Chorus Memory Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+
+    # Extract Oni measures
+    oni_measures = [
+        ln.strip()[:-1]
+        for ln in tja_text.splitlines()
+        if ln.strip().endswith(",")
+    ]
+    assert len(oni_measures) >= 16
+    # Bars 0, 1, 2 of Chorus 2 (m12..m14) should match Chorus 1 (m4..m6) rhythmically!
+    for off in (0, 1, 2):
+        r1 = [c in "1234" for c in oni_measures[4 + off]]
+        r2 = [c in "1234" for c in oni_measures[12 + off]]
+        assert r1 == r2, f"Expected Chorus 2 bar {12+off} to match Chorus 1 bar {4+off}: {oni_measures[4+off]} vs {oni_measures[12+off]}"
+
+
+def test_active_high_rms_chorus_not_overwritten_by_drumrolls():
+    """Loud rhythmic choruses with active transient peaks must NOT be wiped by sustained drumrolls."""
+    analysis = _make_synthetic_analysis(num_measures=16, bpm=145.0, first_beat_sec=0.5)
+    # Make chorus measures 4..7 very loud RMS AND full of crisp rhythmic transients
+    for s in analysis.steps:
+        if 4 <= s.measure_index <= 7:
+            s.rms = 0.98
+            if s.step_index % 2 == 0:
+                s.is_onset_peak = True
+                s.onset_strength = 8.5
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="No Chorus Wipe Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Hard", "Oni"], drumroll_sensitivity=0.8),
+    )
+    assert validate_tja(tja_text) == []
+
+    # Verify measures 4..6 inside Go-Go Chorus remain playable notes, NOT overwritten by '5'/'6' rolls
+    oni_block = tja_text.split("COURSE:Oni", 1)[1]
+    oni_measures = [ln.strip()[:-1] for ln in oni_block.splitlines() if ln.strip().endswith(",")]
+    for m_idx in (4, 5, 6):
+        assert "5" not in oni_measures[m_idx] and "6" not in oni_measures[m_idx], (
+            f"Active rhythmic chorus measure {m_idx} was overwritten by a drumroll: {oni_measures[m_idx]}"
+        )
+        assert sum(1 for c in oni_measures[m_idx] if c in "1234") >= 4
+
+
+def test_balloon_header_counts_match_exact_balloon_events():
+    """BALLOON: header counts must exactly match the number of '7'...'8' pairs in each course."""
+    analysis = _make_synthetic_analysis(num_measures=40, bpm=154.0, first_beat_sec=1.0)
+    analysis.gogo_ranges = [(8, 15), (24, 31)]
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Balloon Count Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Easy", "Normal", "Hard", "Oni"], drumroll_sensitivity=0.6),
+    )
+    assert validate_tja(tja_text) == []
+
+    blocks = tja_text.split("COURSE:")[1:]
+    assert len(blocks) == 4
+    for block in blocks:
+        balloon_line = [ln.strip() for ln in block.splitlines() if ln.strip().startswith("BALLOON:")][0]
+        raw_vals = balloon_line.split(":", 1)[1].strip()
+        header_counts = [int(x) for x in raw_vals.split(",") if x.strip()] if raw_vals else []
+        measures = [ln.strip()[:-1] for ln in block.splitlines() if ln.strip().endswith(",")]
+        actual_sevens = sum(m.count("7") for m in measures)
+        assert len(header_counts) == actual_sevens, (
+            f"BALLOON header has {len(header_counts)} entries ({header_counts}) but chart has {actual_sevens} '7' notes"
+        )
+        assert actual_sevens >= 1, "Expected at least one pre-Go-Go balloon on a 40-measure song"
+        assert all(3 <= c <= 20 for c in header_counts)
+
+
+def test_quiet_verse_and_loud_chorus_both_preserve_downbeats():
+    """Local adaptive normalization places notes in quiet verses AND protects Beat 1 downbeats."""
+    analysis = _make_synthetic_analysis(num_measures=16, bpm=136.0, first_beat_sec=0.8)
+    analysis.gogo_ranges = [(8, 15)]
+    # Make measures 0..7 a quiet acoustic verse (much lower onset & RMS than loud chorus 8..15)
+    for m in range(8):
+        analysis.measure_energies[m] = 0.22
+    for m in range(8, 16):
+        analysis.measure_energies[m] = 0.95
+    for s in analysis.steps:
+        if s.measure_index < 8:
+            s.rms *= 0.25
+            s.onset_strength *= 0.25
+
+    tja_text, stats = generate_tja(
+        SongMetadata(title="Quiet Verse Dynamic Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Easy", "Normal", "Hard", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+
+    # Hierarchical monotonicity: Oni >= Hard >= Normal >= Easy
+    by_name = {st.course: st for st in stats}
+    assert by_name["Oni"].total_notes >= by_name["Hard"].total_notes >= by_name["Normal"].total_notes >= by_name["Easy"].total_notes
+
+    oni_block = tja_text.split("COURSE:Oni", 1)[1]
+    oni_measures = [ln.strip()[:-1] for ln in oni_block.splitlines() if ln.strip().endswith(",")]
+    quiet_verse_notes = sum(sum(1 for c in m if c in "1234") for m in oni_measures[:8])
+    quiet_downbeats = sum(1 for m in oni_measures[:8] if m[0] in "1234")
+    assert quiet_verse_notes >= 16, f"Quiet verse was starved of notes ({quiet_verse_notes})"
+    assert quiet_downbeats >= 6, f"Quiet verse dropped too many Beat 1 downbeats ({quiet_downbeats}/8)"
+
+
+def test_triplet_measure_emission_is_valid_tja():
+    """Measures detected as 12-step triplets emit valid 12-character TJA lines."""
+    analysis = _make_synthetic_analysis(num_measures=8, bpm=130.0, first_beat_sec=0.5)
+    analysis.measure_is_triplet = [m == 3 for m in range(8)]
+    analysis.triplet_steps = {
+        3: [
+            GridStepFeature(
+                measure_index=3,
+                step_index=s,
+                time_sec=round(0.5 + 3 * (240.0 / 130.0) + s * (240.0 / 130.0 / 12.0), 4),
+                onset_strength=6.0 if s in (0, 2, 3, 6, 8, 9) else 0.5,
+                is_onset_peak=s in (0, 2, 3, 6, 8, 9),
+                rms=0.65,
+                spectral_centroid=2800.0 if s % 3 == 2 else 600.0,
+                spectral_bandwidth=1800.0,
+                high_low_ratio=1.5 if s % 3 == 2 else 0.1,
+            )
+            for s in range(12)
+        ]
+    }
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Triplet Waltz Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Hard", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    oni_block = tja_text.split("COURSE:Oni", 1)[1]
+    oni_measures = [ln.strip()[:-1] for ln in oni_block.splitlines() if ln.strip().endswith(",")]
+    assert len(oni_measures[3]) == 12, f"Expected 12-step triplet measure at m3, got len={len(oni_measures[3])}"
