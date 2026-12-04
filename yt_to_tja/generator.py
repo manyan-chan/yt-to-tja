@@ -63,18 +63,18 @@ HALF_TEMPLATES_ONI: Tuple[Tuple[str, float, float, float, bool], ...] = (
     ("10111011", 0.18, 0.28, 0.26, True),  # D-221-22
     ("10101011", 0.16, 0.22, 0.22, True),
     # Signature 3+3 (RLR-LRL) & 5-note alternating-hand compounds (11212, 22121, 11221, 11121)!
-    ("11101110", 0.22, 0.44, 0.25, True),  # 112-221- (classic double-3 RLR/LRL!!)
-    ("11111000", 0.24, 0.46, 0.22, True),  # 11212--- (classic 5-note + clean breath!!)
-    ("10001111", 0.16, 0.30, 0.26, True),  # D---1122
-    ("11111010", 0.22, 0.48, 0.26, True),  # 11212-K- (classic 5-note + groove accent!!)
-    ("10111110", 0.22, 0.46, 0.26, True),  # D-11212- (beat 1 + 5-note compound!!)
-    ("00111110", 0.14, 0.34, 0.30, True),  # --11212- (syncopated 5-note pickup!)
-    ("10101111", 0.18, 0.34, 0.28, True),  # D-K-1122
-    ("11110110", 0.12, 0.30, 0.34, True),  # 1122-22-
-    ("11111011", 0.12, 0.34, 0.36, True),  # 11212-22
-    ("11101111", 0.12, 0.34, 0.40, True),  # 112-2211 (3+4 compound!)
-    ("11111110", 0.08, 0.34, 0.46, True),  # 7-note stream burst (1121221-)!
-    ("11111111", 0.04, 0.30, 0.54, True),  # 8-note Go-Go climax stream (11221122)
+    ("11101110", 0.18, 0.32, 0.25, True),  # 112-221- (classic double-3 RLR/LRL!!)
+    ("11111000", 0.18, 0.30, 0.24, True),  # 11212--- (classic 5-note + clean breath!!)
+    ("10001111", 0.14, 0.26, 0.26, True),  # D---1122
+    ("11111010", 0.18, 0.34, 0.26, True),  # 11212-K- (classic 5-note + groove accent!!)
+    ("10111110", 0.18, 0.32, 0.26, True),  # D-11212- (beat 1 + 5-note compound!!)
+    ("00111110", 0.12, 0.26, 0.30, True),  # --11212- (syncopated 5-note pickup!)
+    ("10101111", 0.16, 0.28, 0.28, True),  # D-K-1122
+    ("11110110", 0.12, 0.26, 0.34, True),  # 1122-22-
+    ("11111011", 0.12, 0.28, 0.36, True),  # 11212-22
+    ("11101111", 0.12, 0.28, 0.40, True),  # 112-2211 (3+4 compound!)
+    ("11111110", 0.08, 0.28, 0.46, True),  # 7-note stream burst (1121221-)!
+    ("11111111", 0.04, 0.26, 0.54, True),  # 8-note Go-Go climax stream (11221122)
 )
 
 # Canonical alternating-hand RLR/LRL compound vocabularies (16th-note clusters len 2..8)
@@ -271,6 +271,32 @@ def _find_drumrolls_and_balloons(
         return True
 
     # 1. Pre-Go-Go buildup Balloons ('7'...'8') & End-of-Go-Go climax Balloons / Big Drumrolls ('6'...'8')
+    # Strictly gated by low transient density (peak_count <= 1) so active vocal pickups are NEVER wiped!
+    # At high BPM (>=150), prefer longer spans (steps 4..13) so balloons last ~0.7-1.2s (7-12 hits on Oni).
+    def _pick_quiet_balloon_span(meas_idx: int) -> Optional[Tuple[int, int]]:
+        cand_spans = (
+            [(4, 13), (6, 13), (8, 13)]
+            if bpm >= 150.0
+            else [(6, 13), (8, 13), (4, 13)]
+        )
+        for s_off, e_off in cand_spans:
+            s_i = meas_idx * subdivisions + s_off
+            e_i = meas_idx * subdivisions + e_off
+            if e_i >= n or not _is_far_enough(s_i, 32):
+                continue
+            seg_rms = float(np.mean([steps[k].rms for k in range(s_i, e_i + 1)]))
+            if seg_rms < rms_threshold * 0.38:
+                continue
+            # Count genuine transient / vocal-pickup peaks inside this candidate balloon window
+            peak_cnt = sum(
+                1
+                for k in range(s_i + 1, e_i + 1)
+                if steps[k].is_onset_peak and steps[k].onset_strength > low_onset_ceil
+            )
+            if peak_cnt <= 1:
+                return (s_i, e_i)
+        return None
+
     if use_fun_sculpting and num_measures >= 16 and drumroll_sensitivity >= 0.20:
         max_balloons = 3 if num_measures >= 64 else (2 if num_measures >= 32 else 1)
         balloon_count = 0
@@ -281,30 +307,24 @@ def _find_drumrolls_and_balloons(
             pre_m = g_start - 1
             if pre_m < 2 or pre_m in occupied_measures or pre_m in gogo_measure_set:
                 continue
-            start_idx = pre_m * subdivisions + 8
-            end_idx = pre_m * subdivisions + 13
-            if end_idx >= n or not _is_far_enough(start_idx, 32):
-                continue
-            seg_rms = float(np.mean([steps[k].rms for k in range(start_idx, end_idx + 1)]))
-            if seg_rms >= rms_threshold * 0.40:
-                events.append((start_idx, end_idx, "7"))
+            span = _pick_quiet_balloon_span(pre_m)
+            if span is not None:
+                events.append((span[0], span[1], "7"))
                 occupied_measures.add(pre_m)
                 balloon_count += 1
 
-        # End of long (>= 8 bar) Go-Go Chorus -> Balloon or Big Drumroll ('6')
+        # End of long (>= 8 bar) Go-Go Chorus -> Balloon or Big Drumroll ('6') on true low-transient hold
         for idx_g, (g_start, g_end) in enumerate(sorted(gogo_ranges)):
             if (g_end - g_start + 1) < 8 or g_end in occupied_measures or g_end >= num_measures - 1:
                 continue
-            start_idx = g_end * subdivisions + 8
-            end_idx = g_end * subdivisions + 13
-            if end_idx >= n or not _is_far_enough(start_idx, 48):
+            span = _pick_quiet_balloon_span(g_end)
+            if span is None or not _is_far_enough(span[0], 48):
                 continue
             if balloon_count < max_balloons and idx_g % 2 == 0:
-                events.append((start_idx, end_idx, "7"))
+                events.append((span[0], span[1], "7"))
                 balloon_count += 1
             else:
-                # Climax Big Drumroll ('6'...'8') at end of Go-Go Chorus!
-                events.append((start_idx, end_idx, "6"))
+                events.append((span[0], span[1], "6"))
             occupied_measures.add(g_end)
 
     # 2. Genuine sustained high-RMS holds with LOW transient density (never wipes active rhythmic choruses!)
@@ -526,8 +546,9 @@ def _pick_best_cluster_motif(
     vocab: Tuple[str, ...],
     prefer_compound: bool,
     prev_cluster_pat: Optional[str],
+    prev_note_color: Optional[str] = None,
 ) -> str:
-    """Select the canonical Taiko 16th-note motif balancing [-1, +1] timbre, flow, and call-and-response."""
+    """Select the canonical Taiko 16th-note motif balancing [-1, +1] timbre, Viterbi continuity, and call-and-response."""
     best_pat = vocab[0]
     best_val = -1e9
     inverted_prev = _invert_colors(prev_cluster_pat) if prev_cluster_pat else None
@@ -537,12 +558,19 @@ def _pick_best_cluster_motif(
         if prefer_compound and len(pat) >= 3:
             is_monotone = len(set(pat)) == 1
             val += -0.40 if is_monotone else 0.20
-        # Strongly reward symmetrical call-and-response pairs (112 -> 221, 121 -> 212, 11212 -> 22121)!
+        # Strongly reward symmetrical call-and-response pairs within the same phrase (112 -> 221, 11212 -> 22121)!
         if inverted_prev and pat == inverted_prev:
             val += 0.34
         # Mildly discourage repeating the exact same color pattern back-to-back unless audio demands it
         if prev_cluster_pat and pat == prev_cluster_pat and len(pat) >= 3:
             val -= 0.12
+        # Preserve smooth color flow out of the immediately preceding Viterbi-colored 8th note (gap <= 2):
+        # alternating into a contrasting entry color (e.g. 20 -> 112, 10 -> 221) avoids jarring single-color pileups.
+        if prev_note_color in ("1", "2"):
+            if pat[0] != prev_note_color:
+                val += 0.15
+            elif len(pat) >= 2 and pat[0] == prev_note_color and pat[1] == prev_note_color:
+                val -= 0.10
         for ch, sc in zip(pat, ka_scores):
             val += 0.78 * (sc if ch == "2" else -sc)
         if val > best_val:
@@ -596,11 +624,12 @@ def _optimize_colors_viterbi_and_motifs(
             grid[p_i] = c
 
     # 2. Snap contiguous 16th-note clusters (Hard/Oni) onto iconic alternating-hand arcade motifs
-    #    with symmetrical call-and-response memory (no post-hoc _balance_monotone_runs ever breaks them!)
+    #    with phrase-scoped call-and-response memory and Viterbi entry-color continuity!
     cluster_count = 0
     if preset.name in ("Hard", "Oni"):
         visited = [False] * n
         prev_pat_by_len: Dict[int, str] = {}
+        last_cluster_end_idx = -100
         i = 0
         while i < n:
             if visited[i] or grid[i] not in ("1", "2"):
@@ -616,6 +645,10 @@ def _optimize_colors_viterbi_and_motifs(
 
             run_len = len(run)
             if run_len >= 2:
+                # Reset phrase call-and-response memory when gap from previous cluster exceeds 1 measure (16 steps)
+                if (run[0] - last_cluster_end_idx) > 16:
+                    prev_pat_by_len.clear()
+
                 cluster_count += 1
                 in_gogo = steps[run[0]].measure_index in gogo_measure_set
                 offset = 0
@@ -632,17 +665,28 @@ def _optimize_colors_viterbi_and_motifs(
 
                     chunk_indices = run[offset : offset + chunk_len]
                     if chunk_len in CLUSTER_VOCAB_ARCADE:
+                        # Look up immediately preceding Viterbi-colored note (within gap <= 2) for smooth entry flow
+                        first_idx = chunk_indices[0]
+                        prev_note_col: Optional[str] = None
+                        for back_off in (1, 2):
+                            p_i = first_idx - back_off
+                            if p_i >= 0 and grid[p_i] in ("1", "2"):
+                                prev_note_col = grid[p_i]
+                                break
+
                         chunk_scores = [ka_scores[idx] for idx in chunk_indices]
                         pattern = _pick_best_cluster_motif(
                             chunk_scores,
                             CLUSTER_VOCAB_ARCADE[chunk_len],
                             prefer_compound=(in_gogo or preset.name == "Oni"),
                             prev_cluster_pat=prev_pat_by_len.get(chunk_len),
+                            prev_note_color=prev_note_col,
                         )
                         prev_pat_by_len[chunk_len] = pattern
                         for idx, ch in zip(chunk_indices, pattern):
                             grid[idx] = ch
                     offset += chunk_len
+                last_cluster_end_idx = run[-1]
             i += 1
     elif preset.name == "Normal":
         # Count 8th-note rhythmic clusters on Normal for stats
@@ -693,9 +737,9 @@ def _fit_half_measure_template(
             score += stream_boost + turnaround_boost
 
         # Explicitly showcase classic 5-note alternating-hand compounds (11212 / 11221 / 22121) & 3+3 bursts
-        # on alternating Go-Go bars and 4th-bar turnarounds for exhilarating RLR/LRL arcade flow!
+        # ONLY when actual odd-16th audio activity supports it (gated by caller; modest +0.18 bonus).
         if favor_five_note and mask in ("11111000", "11111010", "10111110", "11101110"):
-            score += 0.42
+            score += 0.18
 
         # Anti-staleness freshness: discourage repeating the exact same half-bar >2 times in recent 4 halves
         if recent_masks and mask != "00000000":
@@ -706,12 +750,14 @@ def _fit_half_measure_template(
                 score -= 0.10
 
         for j, ch in enumerate(mask):
-            sig = half_signals[j]
-            if j == 0:
-                sig += downbeat_boost
+            raw_sig = float(half_signals[j])
+            sig = raw_sig + (downbeat_boost if j == 0 else 0.0)
             slot_thresh = threshold + (odd16_extra_thresh if (j % 2 == 1) else 0.0)
             if ch == "1":
                 score += sig - slot_thresh
+                # Ghost-note penalty: prevent templates from hallucinating notes on dead air just for bonuses!
+                if raw_sig < 0.15:
+                    score -= 0.45
             else:
                 if j % 2 == 0 and sig > threshold + 0.35:
                     score -= (sig - threshold - 0.35) * 0.40
@@ -850,8 +896,11 @@ def _build_master_oni_rhythm_masks(
             h1_blocked = sum(1 for s in range(8) if (m_start + s) in blocked_indices) >= 2
             h2_blocked = sum(1 for s in range(8) if (m_start + 8 + s) in blocked_indices) >= 2
 
-            favor_five_h1 = in_gogo and (m % 4 in (1, 3))
-            favor_five_h2 = (in_gogo and (m % 4 in (1, 3))) or is_turnaround
+            # Gate favor_five_note strictly on actual odd-16th audio activity in each half-measure!
+            h1_odd16_active = sum(1 for j in (1, 3, 5, 7) if float(h1_sigs[j]) >= local_tau * 0.85) >= 2
+            h2_odd16_active = sum(1 for j in (1, 3, 5, 7) if float(h2_sigs[j]) >= local_tau * 0.85) >= 2
+            favor_five_h1 = in_gogo and (m % 4 in (1, 3)) and h1_odd16_active
+            favor_five_h2 = ((in_gogo and (m % 4 in (1, 3))) or is_turnaround) and h2_odd16_active
 
             if h1_blocked:
                 h1_mask = "00000000"
@@ -1694,10 +1743,12 @@ def validate_tja(tja_content: str) -> List[str]:
 
     in_chart = False
     current_course: Optional[str] = None
+    current_balloon_header: Optional[str] = None
     in_roll = False
     in_gogo = False
     courses_found = 0
     course_measure_count = 0
+    course_balloon_notes = 0
 
     header_pattern = re.compile(r"^([A-Z0-9_]+):(.*)$")
 
@@ -1714,6 +1765,7 @@ def validate_tja(tja_content: str) -> List[str]:
                 in_roll = False
                 in_gogo = False
                 course_measure_count = 0
+                course_balloon_notes = 0
                 courses_found += 1
                 continue
             if line == "#END":
@@ -1726,6 +1778,9 @@ def validate_tja(tja_content: str) -> List[str]:
                 seen_headers[key] = val
                 if key == "COURSE":
                     current_course = val
+                    current_balloon_header = None
+                elif key == "BALLOON":
+                    current_balloon_header = val
             else:
                 errors.append(f"Line {line_no}: Unrecognized metadata line outside chart: {line!r}")
         else:
@@ -1740,6 +1795,29 @@ def validate_tja(tja_content: str) -> List[str]:
                     )
                 if course_measure_count == 0:
                     errors.append(f"Line {line_no}: Course '{current_course}' contains zero measures.")
+                # Verify BALLOON: header entry count matches exact number of '7' balloon notes in this course
+                balloon_entries: List[int] = []
+                if current_balloon_header:
+                    for tok in current_balloon_header.split(","):
+                        tok = tok.strip()
+                        if not tok:
+                            continue
+                        try:
+                            val_int = int(tok)
+                            if val_int <= 0:
+                                errors.append(
+                                    f"Line {line_no}: Course '{current_course}' has non-positive BALLOON count {tok!r}."
+                                )
+                            balloon_entries.append(val_int)
+                        except ValueError:
+                            errors.append(
+                                f"Line {line_no}: Course '{current_course}' has non-integer BALLOON entry {tok!r}."
+                            )
+                if len(balloon_entries) != course_balloon_notes:
+                    errors.append(
+                        f"Line {line_no}: Course '{current_course}' BALLOON header lists {len(balloon_entries)} "
+                        f"count(s) but chart contains {course_balloon_notes} balloon note(s) ('7')."
+                    )
                 in_chart = False
                 in_roll = False
                 in_gogo = False
@@ -1790,6 +1868,8 @@ def validate_tja(tja_content: str) -> List[str]:
                     if in_roll:
                         errors.append(f"Line {line_no}: Nested roll/balloon start {ch!r} before previous '8'.")
                     in_roll = True
+                    if ch == "7":
+                        course_balloon_notes += 1
                 elif ch == "8":
                     if not in_roll:
                         errors.append(f"Line {line_no}: Stray roll terminator '8' without an active roll.")

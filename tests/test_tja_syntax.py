@@ -260,6 +260,10 @@ def test_validator_rejects_broken_tja_cases():
     errs = validate_tja(base + "1000200010002000,\n")
     assert any("#END" in e for e in errs)
 
+    # Mismatched BALLOON header count vs '7' balloon notes
+    errs = validate_tja(base + "7000080000000000,\n#END\n")
+    assert any("balloon" in e.lower() for e in errs)
+
 
 def test_phrase_group_repetition_matches_chorus1_and_chorus2():
     """Measures sharing a phrase_group_id (Chorus 1 & Chorus 2) produce consistent patterns."""
@@ -324,6 +328,12 @@ def test_balloon_header_counts_match_exact_balloon_events():
     """BALLOON: header counts must exactly match the number of '7'...'8' pairs in each course."""
     analysis = _make_synthetic_analysis(num_measures=40, bpm=154.0, first_beat_sec=1.0)
     analysis.gogo_ranges = [(8, 15), (24, 31)]
+    # Make pre-Go-Go measures 7 & 23 genuine sustained holds/risers (high RMS, low transient peaks)
+    for s in analysis.steps:
+        if s.measure_index in (7, 23) and 4 <= s.step_index <= 13:
+            s.rms = 0.85
+            s.is_onset_peak = (s.step_index == 4)
+            s.onset_strength = 4.5 if s.step_index == 4 else 0.4
     tja_text, _ = generate_tja(
         SongMetadata(title="Balloon Count Test", artist="Tester"),
         analysis,
@@ -344,6 +354,53 @@ def test_balloon_header_counts_match_exact_balloon_events():
         )
         assert actual_sevens >= 1, "Expected at least one pre-Go-Go balloon on a 40-measure song"
         assert all(3 <= c <= 20 for c in header_counts)
+
+
+def test_pre_gogo_vocal_pickup_not_wiped_by_balloon():
+    """Active vocal/transient pickups right before #GOGOSTART must NOT be overwritten by a balloon."""
+    analysis = _make_synthetic_analysis(num_measures=24, bpm=160.0, first_beat_sec=1.0)
+    analysis.gogo_ranges = [(8, 15)]
+    # Fill measure 7 (pre-Go-Go) with rapid vocal pickup transients!
+    for s in analysis.steps:
+        if s.measure_index == 7 and s.step_index in (4, 6, 8, 10, 12, 14):
+            s.rms = 0.82
+            s.is_onset_peak = True
+            s.onset_strength = 8.0
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Vocal Pickup Protection", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.7),
+    )
+    assert validate_tja(tja_text) == []
+    oni_measures = [ln.strip()[:-1] for ln in tja_text.splitlines() if ln.strip().endswith(",")]
+    assert "7" not in oni_measures[7], f"Active vocal pickup in m7 was wiped by a balloon: {oni_measures[7]}"
+
+
+def test_gogo_dead_air_does_not_hallucinate_five_note_burst():
+    """Templates must NOT hallucinate 5-note bursts on held/dead-air Go-Go bars with zero odd-16th transients."""
+    analysis = _make_synthetic_analysis(num_measures=16, bpm=150.0, first_beat_sec=1.0)
+    analysis.gogo_ranges = [(4, 11)]
+    # Bar 5 (m % 4 == 1 inside Go-Go!) has ONLY Beat 1 and Beat 3 hits — dead air everywhere else
+    for s in analysis.steps:
+        if s.measure_index == 5:
+            if s.step_index in (0, 8):
+                s.is_onset_peak = True
+                s.onset_strength = 6.0
+                s.rms = 0.70
+            else:
+                s.is_onset_peak = False
+                s.onset_strength = 0.0
+                s.rms = 0.20
+    tja_text, _ = generate_tja(
+        SongMetadata(title="No Ghost Burst Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    oni_measures = [ln.strip()[:-1] for ln in tja_text.splitlines() if ln.strip().endswith(",")]
+    # Should NOT hallucinate a 5-note 16th run on bar 5's empty air!
+    assert "11111" not in oni_measures[5].replace("2", "1").replace("3", "1").replace("4", "1")
+    assert sum(1 for c in oni_measures[5] if c in "1234") <= 4
 
 
 def test_quiet_verse_and_loud_chorus_both_preserve_downbeats():

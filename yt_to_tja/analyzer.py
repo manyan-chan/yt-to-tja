@@ -320,13 +320,12 @@ def _detect_first_beat_sec(
             cur_mod4 = int(round((first_beat_candidate - beat_phi) / beat_dur)) % 4
             if cur_mod4 != best_mod4:
                 diff_fwd = (best_mod4 - cur_mod4) % 4
-                diff_bwd = diff_fwd - 4
+                diff_bwd = diff_fwd - 4  # -1, -2, or -3 beats
                 cand_fwd = first_beat_candidate + diff_fwd * beat_dur
                 cand_bwd = first_beat_candidate + diff_bwd * beat_dur
-                if cand_bwd >= 0.0 and abs(cand_bwd - first_active_time) <= 1.2 * beat_dur:
-                    first_beat_candidate = cand_bwd
-                elif diff_fwd == 1 and (cand_fwd - first_active_time) <= 1.2 * beat_dur:
-                    first_b_idx = int(round(first_beat_candidate / frame_dur))
+                if diff_fwd == 1 and (cand_fwd - first_active_time) <= 1.2 * beat_dur:
+                    # Only skip forward 1 beat if first_active_time is a tiny soft pickup
+                    first_b_idx = int(round(max(0.0, first_beat_candidate) / frame_dur))
                     next_b_idx = int(round(cand_fwd / frame_dur))
                     if (
                         0 <= first_b_idx < n_frames
@@ -334,8 +333,14 @@ def _detect_first_beat_sec(
                         and env_smooth[next_b_idx] > env_smooth[first_b_idx] * 1.15
                     ):
                         first_beat_candidate = cand_fwd
+                    else:
+                        first_beat_candidate = cand_bwd
+                else:
+                    # Step backward to align Bar 1 with true Downbeat 1 — even when cand_bwd < 0.0
+                    # (produces a valid positive OFFSET: padding Measure 0 with leading 0s for 2-3 beat pickups!)
+                    first_beat_candidate = cand_bwd
 
-    return max(0.0, round(first_beat_candidate, 4))
+    return round(first_beat_candidate, 4)
 
 
 def _estimate_demo_start(rms: np.ndarray, sr: int, hop_length: int, duration_sec: float) -> float:
@@ -823,8 +828,19 @@ def analyze_audio(
     low_mask = (freqs >= 30.0) & (freqs <= 350.0)
     high_mask = (freqs >= 1800.0) & (freqs <= 10500.0)
 
+    def _mel_stem_onset(S_stem: np.ndarray, fmin: float, fmax: float, top_db: float = 45.0) -> np.ndarray:
+        """Compute artifact-resistant stem onset strength via mel-scaled power spectrogram capped at top_db=45 dB."""
+        power = S_stem ** 2
+        if float(np.max(power)) <= 1e-10:
+            return np.zeros(S_stem.shape[1], dtype=np.float64)
+        mel_p = librosa.feature.melspectrogram(
+            S=power, sr=sr, n_mels=64, fmin=fmin, fmax=min(fmax, sr * 0.49)
+        )
+        mel_db = librosa.power_to_db(mel_p, ref=np.max, top_db=top_db)
+        return librosa.onset.onset_strength(S=mel_db, sr=sr, hop_length=HOP_LENGTH)
+
     if stems is not None:
-        # True 4-stem Demucs feature extraction!
+        # True 4-stem Demucs feature extraction with mel-scaled top_db=45 dB onset envelopes!
         y_drums = stems["drums"]
         y_bass = stems["bass"]
         y_other = stems["other"]
@@ -835,15 +851,10 @@ def analyze_audio(
         S_other = np.abs(librosa.stft(y_other, n_fft=N_FFT, hop_length=HOP_LENGTH))
         S_bass = np.abs(librosa.stft(y_bass, n_fft=N_FFT, hop_length=HOP_LENGTH))
 
-        onset_drums = librosa.onset.onset_strength(
-            S=librosa.amplitude_to_db(S_drums + 1e-6, ref=np.max), sr=sr, hop_length=HOP_LENGTH
-        )
-        onset_vocals = librosa.onset.onset_strength(
-            S=librosa.amplitude_to_db(S_vocals + 1e-6, ref=np.max), sr=sr, hop_length=HOP_LENGTH
-        )
-        onset_other = librosa.onset.onset_strength(
-            S=librosa.amplitude_to_db(S_other + 1e-6, ref=np.max), sr=sr, hop_length=HOP_LENGTH
-        )
+        # Vocal fundamentals live in 80-4000 Hz; drums & other span 30-10000 Hz; top_db=45 kills -50 dB bleed!
+        onset_drums = _mel_stem_onset(S_drums, fmin=30.0, fmax=10000.0, top_db=45.0)
+        onset_vocals = _mel_stem_onset(S_vocals, fmin=80.0, fmax=4000.0, top_db=45.0)
+        onset_other = _mel_stem_onset(S_other, fmin=30.0, fmax=10000.0, top_db=45.0)
 
         n_frames = min(
             len(onset_full),
@@ -910,14 +921,10 @@ def analyze_audio(
         vox_onset = 0.52 * vocal_onset_norm + 0.30 * perc_norm + 0.18 * other_onset_norm
         combined_onset = ((1.0 - vocal_active_weight) * inst_onset + vocal_active_weight * vox_onset) * onset_scale_ref
     else:
-        # Fast CPU-only STFT HPSS fallback (margin=3.0 for crisp drum/melody separation)
+        # Fast CPU-only STFT HPSS fallback (margin=3.0) with mel-scaled top_db=45 dB onset envelopes
         S_harm, S_perc = librosa.decompose.hpss(S, margin=3.0)
-        onset_perc = librosa.onset.onset_strength(
-            S=librosa.amplitude_to_db(S_perc + 1e-6, ref=np.max), sr=sr, hop_length=HOP_LENGTH
-        )
-        onset_harm = librosa.onset.onset_strength(
-            S=librosa.amplitude_to_db(S_harm + 1e-6, ref=np.max), sr=sr, hop_length=HOP_LENGTH
-        )
+        onset_perc = _mel_stem_onset(S_perc, fmin=30.0, fmax=10000.0, top_db=45.0)
+        onset_harm = _mel_stem_onset(S_harm, fmin=80.0, fmax=6000.0, top_db=45.0)
         n_frames = min(len(onset_full), len(onset_perc), len(onset_harm), S.shape[1])
         onset_full = onset_full[:n_frames]
         onset_perc = onset_perc[:n_frames]
@@ -990,7 +997,9 @@ def analyze_audio(
     step_dur_default = measure_dur / float(subdivisions)
     frame_dur = HOP_LENGTH / float(sr)
 
-    grid_origin = max(0.0, -offset_sec)
+    # Allow negative grid_origin (positive TJA OFFSET:) so 2-3 beat pickups pad Measure 0 cleanly while
+    # locking Bar 1 and all subsequent bar lines strictly to the true detected Beat 1 downbeat!
+    grid_origin = -offset_sec
     remaining = max(step_dur_default, duration_sec - grid_origin)
     num_measures = max(1, int(math.ceil(remaining / measure_dur)))
 
