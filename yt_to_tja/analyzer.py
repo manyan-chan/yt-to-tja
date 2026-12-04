@@ -370,6 +370,7 @@ def _detect_measure_energies_and_gogo(
     steps: List[GridStepFeature],
     num_measures: int,
     subdivisions: int,
+    measure_active_layers: Optional[List[str]] = None,
 ) -> Tuple[List[float], List[Tuple[int, int]]]:
     """Compute per-measure energy (0..1) and detect multi-chorus Go-Go Time ranges [(start_m, end_m)].
 
@@ -468,6 +469,14 @@ def _detect_measure_energies_and_gogo(
             start += 1
         while end > start and norm_energies[end] < 0.35:
             end -= 1
+
+        # Avoid starting Go-Go Time during the opening intro riff on full-length songs (>= 64 bars):
+        # if Demucs detected vocals in the song and this early block (start < 16) is purely instrumental, skip it!
+        has_vocals_in_song = bool(measure_active_layers and ("vocals" in measure_active_layers))
+        if has_vocals_in_song and num_measures >= 64 and start < 16:
+            seg_layers = measure_active_layers[start : end + 1] if measure_active_layers else []
+            if seg_layers and seg_layers.count("vocals") < len(seg_layers) * 0.4:
+                continue
 
         # Avoid starting Go-Go Time right at measure 0 on full songs
         if start < 4 and num_measures >= 24:
@@ -619,7 +628,10 @@ def _compute_measure_similarities_and_groups(
     sim_refs: List[Optional[int]] = [None] * num_measures
     sim_scores: List[float] = [0.0] * num_measures
     phrase_group_ids: List[int] = [-1] * num_measures
+    group_anchor: Dict[int, int] = {}
+    group_size: Dict[int, int] = {}
     next_group_id = 0
+    max_group_members = 4  # Prevents collapsing an entire 30-bar verse/chorus into 1 cookie-cutter bar!
 
     for m in range(num_measures):
         if descriptors[m] is None:
@@ -630,35 +642,36 @@ def _compute_measure_similarities_and_groups(
         best_rank_score = 0.0
         best_raw_sim = 0.0
 
-        # 1. Short-range musical phrase lags (4-bar, 2-bar, 8-bar) requiring genuine rhythmic match
-        for lag, lag_bonus in ((4, 0.05), (2, 0.04), (8, 0.03), (1, -0.06)):
+        # 1. Exact 4-bar / 8-bar phrase repeats ONLY (never lag 1 or 2 inside the same 4-bar phrase,
+        #    so bars 1, 2, 3, and 4 follow the actual vocal/lead melody instead of cloning bar 1!)
+        for lag, lag_bonus in ((4, 0.04), (8, 0.03)):
             ref = m - lag
             if ref < 0 or descriptors[ref] is None:
                 continue
             ref_layer = measure_active_layers[ref] if ref < len(measure_active_layers) else "mixed"
             if ref_layer != cur_layer:
                 continue
-            if onset_sim_mat[m, ref] < 0.78:
+            if onset_sim_mat[m, ref] < 0.85:
                 continue
             raw_sim = float(sim_mat[m, ref])
-            if raw_sim + lag_bonus > best_rank_score:
+            if raw_sim >= 0.87 and raw_sim + lag_bonus > best_rank_score:
                 best_rank_score = raw_sim + lag_bonus
                 best_raw_sim = raw_sim
                 best_ref = ref
 
-        # 2. Long-range section matching (Chorus 2 <-> Chorus 1, Verse 2 <-> Verse 1)
-        # Strictly requires same active layer, strong rhythmic similarity (>=0.82), and 2-bar context (>=0.85)
-        if m >= 16:
-            for ref in range(4, m - 8):
+        # 2. Long-range section matching (Chorus 1 -> Chorus 2, Verse 1 -> Verse 2, lag >= 16 bars)
+        #    Strictly matches same active layer, strong rhythmic similarity (>=0.84), and 2-bar context (>=0.86)
+        if m >= 20:
+            for ref in range(4, m - 15):
                 if descriptors[ref] is None or (ref % 4) != (m % 4):
                     continue
                 ref_layer = measure_active_layers[ref] if ref < len(measure_active_layers) else "mixed"
                 if ref_layer != cur_layer:
                     continue
-                if onset_sim_mat[m, ref] < 0.82:
+                if onset_sim_mat[m, ref] < 0.84:
                     continue
                 s0 = float(sim_mat[m, ref])
-                if s0 < 0.84:
+                if s0 < 0.86:
                     continue
                 ctx_sims = [s0]
                 if m + 1 < num_measures and ref + 1 < m and descriptors[m + 1] is not None and descriptors[ref + 1] is not None:
@@ -666,21 +679,34 @@ def _compute_measure_similarities_and_groups(
                 if m - 1 >= 0 and ref - 1 >= 0 and descriptors[m - 1] is not None and descriptors[ref - 1] is not None:
                     ctx_sims.append(float(sim_mat[m - 1, ref - 1]))
                 ctx_avg = float(np.mean(ctx_sims))
-                if ctx_avg >= 0.85 and (ctx_avg + 0.04) > best_rank_score:
-                    best_rank_score = ctx_avg + 0.04
+                if ctx_avg >= 0.86 and (ctx_avg + 0.05) > best_rank_score:
+                    best_rank_score = ctx_avg + 0.05
                     best_raw_sim = ctx_avg
                     best_ref = ref
 
         sim_refs[m] = best_ref
         sim_scores[m] = round(best_raw_sim, 4)
 
-        if best_ref is not None and best_raw_sim >= 0.80:
-            if phrase_group_ids[best_ref] == -1:
-                phrase_group_ids[best_ref] = next_group_id
-                next_group_id += 1
-            phrase_group_ids[m] = phrase_group_ids[best_ref]
-        else:
+        # Anti-transitive grouping: ONLY join `best_ref`'s group if `m` directly matches the group's
+        # root anchor (>= 0.88 cosine, >= 0.85 onset) AND the group has fewer than `max_group_members` bars!
+        joined_group = False
+        if best_ref is not None and best_raw_sim >= 0.86:
+            cand_gid = phrase_group_ids[best_ref]
+            if cand_gid >= 0:
+                root_m = group_anchor[cand_gid]
+                if (
+                    group_size.get(cand_gid, 0) < max_group_members
+                    and float(sim_mat[m, root_m]) >= 0.88
+                    and float(onset_sim_mat[m, root_m]) >= 0.85
+                ):
+                    phrase_group_ids[m] = cand_gid
+                    group_size[cand_gid] = group_size.get(cand_gid, 1) + 1
+                    joined_group = True
+
+        if not joined_group:
             phrase_group_ids[m] = next_group_id
+            group_anchor[next_group_id] = m
+            group_size[next_group_id] = 1
             next_group_id += 1
 
     return sim_refs, sim_scores, phrase_group_ids, half_sims
@@ -1167,7 +1193,9 @@ def analyze_audio(
     else:
         measure_active_layers = ["mixed"] * num_measures
 
-    measure_energies, gogo_ranges = _detect_measure_energies_and_gogo(steps, num_measures, subdivisions)
+    measure_energies, gogo_ranges = _detect_measure_energies_and_gogo(
+        steps, num_measures, subdivisions, measure_active_layers=measure_active_layers
+    )
     sim_refs, sim_scores, phrase_group_ids, half_sims = _compute_measure_similarities_and_groups(
         steps, chroma, mfcc, measure_active_layers, num_measures, subdivisions, measure_starts, measure_dur, frame_dur
     )

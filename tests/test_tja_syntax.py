@@ -505,3 +505,181 @@ def test_triplet_measure_emission_is_valid_tja():
     oni_block = tja_text.split("COURSE:Oni", 1)[1]
     oni_measures = [ln.strip()[:-1] for ln in oni_block.splitlines() if ln.strip().endswith(",")]
     assert len(oni_measures[3]) == 12, f"Expected 12-step triplet measure at m3, got len={len(oni_measures[3])}"
+
+
+def test_normal_enforces_eighth_cluster_cap_and_avoids_ping_pong():
+    """Normal must cap cross-bar 8th-note chains to <=4 (<=3 in Verse) and avoid long D-K-D-K ping-pong streaks."""
+    analysis = _make_synthetic_analysis(num_measures=24, bpm=154.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(8, 15)]
+    # Make every 8th-note slot strong with alternating centroid to aggressively tempt D-K-D-K chains!
+    for s in analysis.steps:
+        if s.step_index % 2 == 0:
+            s.is_onset_peak = True
+            s.onset_strength = 8.0
+            s.rms = 0.85
+            is_ka = (s.step_index // 2) % 2 == 1
+            s.spectral_centroid = 3400.0 if is_ka else 500.0
+            s.high_low_ratio = 2.0 if is_ka else 0.08
+        else:
+            s.is_onset_peak = True
+            s.onset_strength = 4.5
+            s.rms = 0.70
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Normal Flow Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Normal", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+
+    normal_block = tja_text.split("COURSE:Normal", 1)[1].split("COURSE:", 1)[0]
+    normal_measures = [ln.strip()[:-1] for ln in normal_block.splitlines() if ln.strip().endswith(",")]
+    flat = "".join(normal_measures)
+
+    # 1. Zero odd 16ths on Normal
+    assert all(flat[i] == "0" for i in range(1, len(flat), 2)), "Normal placed notes on odd 16th slots"
+
+    # 2. Max consecutive 8th-note chain across bar boundaries <= 4 (preset.max_gogo_cluster_len)
+    max_eighth_chain = 0
+    cur_chain = 0
+    for i in range(0, len(flat), 2):
+        if flat[i] in "1234":
+            cur_chain += 1
+            max_eighth_chain = max(max_eighth_chain, cur_chain)
+        else:
+            cur_chain = 0
+    assert max_eighth_chain <= 4, f"Normal produced an 8th-note chain of length {max_eighth_chain} (> 4)"
+
+    # 3. No long D-K-D-K single-note alternation streaks (>= 6 consecutive switches)
+    colors = [("1" if ch in "13" else "2") for ch in flat if ch in "1234"]
+    max_alt = 0
+    cur_alt = 0
+    for i in range(1, len(colors)):
+        if colors[i] != colors[i - 1]:
+            cur_alt += 1
+            max_alt = max(max_alt, cur_alt)
+        else:
+            cur_alt = 0
+    assert max_alt < 6, f"Normal produced {max_alt} consecutive D-K-D-K switches"
+
+
+def test_easy_caps_monotone_don_runs():
+    """Easy must cap monotone Don runs so it never produces 20-30 straight identical notes."""
+    analysis = _make_synthetic_analysis(num_measures=32, bpm=150.0, first_beat_sec=0.5)
+    # Slightly Don-leaning timbre across all 32 measures (mimics vocal/kick heavy J-Pop tracks)
+    for s in analysis.steps:
+        if s.step_index % 4 == 0:
+            s.is_onset_peak = True
+            s.onset_strength = 6.5
+            s.rms = 0.72
+            s.spectral_centroid = 1400.0 if (s.step_index == 8) else 750.0
+            s.high_low_ratio = 0.45 if (s.step_index == 8) else 0.14
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Easy Monotone Cap Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Easy", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+
+    easy_block = tja_text.split("COURSE:Easy", 1)[1].split("COURSE:", 1)[0]
+    easy_measures = [ln.strip()[:-1] for ln in easy_block.splitlines() if ln.strip().endswith(",")]
+    colors = [("1" if ch in "13" else "2") for ch in "".join(easy_measures) if ch in "1234"]
+    assert len(colors) >= 32
+
+    max_mono = 1
+    cur_mono = 1
+    for i in range(1, len(colors)):
+        if colors[i] == colors[i - 1]:
+            cur_mono += 1
+            max_mono = max(max_mono, cur_mono)
+        else:
+            cur_mono = 1
+    assert max_mono <= 10, f"Easy produced an overly long monotone run of {max_mono} notes"
+
+
+def test_oni_gogo_unlocks_five_note_bursts_on_active_audio():
+    """Oni Go-Go should unlock 5-note alternating-hand bursts when active odd-16th transients are present."""
+    analysis = _make_synthetic_analysis(num_measures=20, bpm=154.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(4, 15)]
+    for s in analysis.steps:
+        if 4 <= s.measure_index <= 15:
+            s.rms = 0.90
+            if s.step_index in (0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 14):
+                s.is_onset_peak = True
+                s.onset_strength = 7.5 if (s.step_index % 2 == 0) else 6.2
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Oni Five Note Burst Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    oni_measures = [ln.strip()[:-1] for ln in tja_text.splitlines() if ln.strip().endswith(",")]
+    flat = "".join(oni_measures[4:16])
+    # Count contiguous 16th-note runs of length >= 5
+    cluster_lens = []
+    cur = 0
+    for ch in flat:
+        if ch in "1234":
+            cur += 1
+        else:
+            if cur >= 2:
+                cluster_lens.append(cur)
+            cur = 0
+    if cur >= 2:
+        cluster_lens.append(cur)
+    assert any(cl >= 5 for cl in cluster_lens), (
+        f"Expected >= 1 five-note (or longer) burst in active Oni Go-Go, got clusters: {cluster_lens}"
+    )
+
+
+def test_phrase_group_blocks_transitive_mega_grouping():
+    """Slightly drifting adjacent measures must NOT chain transitively into one mega-group."""
+    import numpy as np
+    from yt_to_tja.analyzer import _compute_measure_similarities_and_groups
+
+    num_measures = 24
+    subdivisions = 16
+    steps = []
+    # Smoothly drift spectral/onset envelope across bars so adjacent bars look similar,
+    # while distant bars are distinct — transitive chaining would falsely merge them all.
+    for m in range(num_measures):
+        phase = m / float(num_measures)
+        for s in range(subdivisions):
+            steps.append(
+                GridStepFeature(
+                    measure_index=m,
+                    step_index=s,
+                    time_sec=round(m * 1.6 + s * 0.1, 4),
+                    onset_strength=5.0 * max(0.0, np.sin(s * 0.5 + phase * 3.0) + 1.0),
+                    is_onset_peak=(s % 2 == 0),
+                    rms=0.65,
+                    spectral_centroid=1000.0 + 400.0 * phase + 150.0 * (s % 4),
+                    spectral_bandwidth=1200.0,
+                    high_low_ratio=0.4 + 0.3 * phase,
+                    vocal_onset=3.0 * max(0.0, np.cos(s * 0.4 + phase * 2.5) + 1.0),
+                )
+            )
+
+    n_frames = num_measures * 16
+    chroma = np.ones((12, n_frames), dtype=np.float64)
+    mfcc = np.ones((13, n_frames), dtype=np.float64)
+    measure_active_layers = ["vocals"] * num_measures
+    measure_starts = [m * 1.6 for m in range(num_measures)]
+
+    _, _, group_ids, _ = _compute_measure_similarities_and_groups(
+        steps=steps,
+        chroma=chroma,
+        mfcc=mfcc,
+        measure_active_layers=measure_active_layers,
+        num_measures=num_measures,
+        subdivisions=subdivisions,
+        measure_starts=measure_starts,
+        default_measure_dur=1.6,
+        frame_dur=0.1,
+    )
+    from collections import Counter
+
+    counts = Counter(g for g in group_ids if g >= 0)
+    assert not counts or max(counts.values()) <= 4, f"Transitive mega-group detected: {counts}"
