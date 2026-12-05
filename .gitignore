@@ -6,3 +6,7 @@ output/
 *.zip
 .gradio/
 .DS_Store
+data/
+models/*.pt
+models/*.pth
+models/*.safetensors

@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from yt_to_tja.config import CHART_STYLES, ChartConfig, DIFFICULTY_ORDER, STEM_MODES
+from yt_to_tja.config import ALL_DIFFICULTY_ORDER, CHART_STYLES, ChartConfig, DIFFICULTY_ORDER, STEM_MODES
 from yt_to_tja.pipeline import run_pipeline
 from yt_to_tja.utils import DependencyError, format_tja_offset
 
@@ -44,16 +44,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--difficulties",
         nargs="+",
-        choices=list(DIFFICULTY_ORDER),
+        choices=list(ALL_DIFFICULTY_ORDER),
         default=list(DIFFICULTY_ORDER),
-        help="Difficulties to generate in chart.tja (default: Easy Normal Hard Oni).",
+        help="Difficulties to generate in chart.tja (default: Easy Normal Hard Oni; optional: Edit).",
     )
     parser.add_argument(
         "--style",
         type=str,
         choices=list(CHART_STYLES),
         default="Arcade Fun",
-        help="Charting style: 'Arcade Fun' (readable Namco-style motifs + breathing room), 'Stream Heavy', or 'Strict Spectral' (default: 'Arcade Fun').",
+        help="Charting style: 'Arcade Fun', 'ML Transformer' (neural model trained on Namco charts), 'Stream Heavy', or 'Strict Spectral' (default: 'Arcade Fun').",
+    )
+    parser.add_argument(
+        "--ml-model",
+        type=Path,
+        default=None,
+        help="Optional path to a trained TaikoChartTransformer .pt checkpoint (used with --style 'ML Transformer').",
+    )
+    parser.add_argument(
+        "--ml-temperature",
+        type=float,
+        default=0.80,
+        help="Sampling temperature for 'ML Transformer' style (lower = safer, higher = more varied; default: 0.80).",
     )
     parser.add_argument(
         "--stem-mode",
@@ -155,6 +167,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         bpm_override=args.bpm,
         offset_adjust_sec=args.offset_adjust,
         genre=args.genre,
+        ml_model_path=args.ml_model,
+        ml_temperature=max(0.0, min(2.0, args.ml_temperature)),
     )
 
     try:

@@ -110,9 +110,9 @@ def render_tja_visual_preview(
         n_div = max(1, len(digits))
         for s_idx, ch in enumerate(digits):
             nx = x0 + (s_idx / float(n_div)) * measure_width
-            if ch in ("5", "6", "7"):
+            if ch in ("5", "6", "7", "9"):
                 roll_start_x = nx
-                roll_is_balloon = ch == "7"
+                roll_is_balloon = ch in ("7", "9")
             elif ch == "8" and roll_start_x is not None:
                 bar_w = max(8.0, nx - roll_start_x)
                 fill_color = "#ff6b35" if roll_is_balloon else "#f9c74f"

@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 
 
 DIFFICULTY_ORDER = ("Easy", "Normal", "Hard", "Oni")
+ALL_DIFFICULTY_ORDER = ("Easy", "Normal", "Hard", "Oni", "Edit")
 
 STEM_MODES = (
     "demucs",  # High Quality: Demucs (htdemucs) 4-stem separation (vocals, drums, bass, other) with HPSS fallback
@@ -16,6 +17,7 @@ STEM_MODES = (
 
 CHART_STYLES = (
     "Arcade Fun",       # Namco/OpenTaiko-inspired readable patterns, phrasing, Go-Go Time, breathing room
+    "ML Transformer",   # Neural Beat-Aligned Transformer trained on ~3,000 official OpenTaiko Hub songs
     "Stream Heavy",     # Higher 16th-note burst density and lively Oni-style streams
     "Strict Spectral",  # Pure spectral onset-to-note mapping without pattern sculpting
 )
@@ -46,13 +48,16 @@ class DifficultyPreset:
     # Standard OpenTaiko / TJAPlayer3 scoring defaults
     score_init: int
     score_diff: int
-    # Empirical official Namco Don proportion target (Easy ~78%, Normal ~72%, Hard ~63%, Oni ~57%)
+    # Empirical official Namco Don proportion target (Easy ~78%, Normal ~71%, Hard ~63%, Oni ~55%, Edit ~54%)
     target_don_ratio: float = 0.62
     # Target notes per active measure (Verse -> Go-Go)
     target_verse_npm: float = 4.0
     target_gogo_npm: float = 5.5
-    # Balloon hits per second when generating balloons (7...8)
+    # Balloon hits per second when generating balloons (7...8) — calibrated to 125-song Namco medians
     balloon_hps: float = 6.0
+    # Minimum post-roll/balloon clearance in 16th-note steps & real seconds across measure boundaries
+    min_roll_clearance_steps: int = 2
+    min_roll_clearance_sec: float = 0.20
 
 
 DEFAULT_DIFFICULTY_PRESETS: Dict[str, DifficultyPreset] = {
@@ -64,15 +69,17 @@ DEFAULT_DIFFICULTY_PRESETS: Dict[str, DifficultyPreset] = {
         onset_percentile=68.0,
         big_note_percentile=84.0,
         min_roll_steps=8,
-        roll_cooldown_steps=48,
+        roll_cooldown_steps=44,
         max_cluster_len=2,
         max_gogo_cluster_len=3,
-        score_init=400,
-        score_diff=120,
+        score_init=800,
+        score_diff=200,
         target_don_ratio=0.78,
-        target_verse_npm=2.0,
-        target_gogo_npm=2.8,
-        balloon_hps=4.0,
+        target_verse_npm=1.9,
+        target_gogo_npm=2.5,
+        balloon_hps=4.6,
+        min_roll_clearance_steps=4,
+        min_roll_clearance_sec=0.40,
     ),
     "Normal": DifficultyPreset(
         name="Normal",
@@ -82,15 +89,17 @@ DEFAULT_DIFFICULTY_PRESETS: Dict[str, DifficultyPreset] = {
         onset_percentile=56.0,
         big_note_percentile=85.0,
         min_roll_steps=8,
-        roll_cooldown_steps=44,
+        roll_cooldown_steps=40,
         max_cluster_len=3,
         max_gogo_cluster_len=4,
-        score_init=500,
-        score_diff=150,
-        target_don_ratio=0.72,
-        target_verse_npm=3.8,
-        target_gogo_npm=4.8,
-        balloon_hps=5.5,
+        score_init=650,
+        score_diff=170,
+        target_don_ratio=0.71,
+        target_verse_npm=3.6,
+        target_gogo_npm=4.6,
+        balloon_hps=5.9,
+        min_roll_clearance_steps=4,
+        min_roll_clearance_sec=0.38,
     ),
     "Hard": DifficultyPreset(
         name="Hard",
@@ -100,19 +109,21 @@ DEFAULT_DIFFICULTY_PRESETS: Dict[str, DifficultyPreset] = {
         onset_percentile=46.0,
         big_note_percentile=85.0,
         min_roll_steps=8,
-        roll_cooldown_steps=40,
+        roll_cooldown_steps=38,
         max_cluster_len=3,
         max_gogo_cluster_len=3,
-        score_init=600,
-        score_diff=180,
-        target_don_ratio=0.60,
+        score_init=480,
+        score_diff=120,
+        target_don_ratio=0.63,
         target_verse_npm=5.2,
         target_gogo_npm=6.4,
-        balloon_hps=8.5,
+        balloon_hps=8.1,
+        min_roll_clearance_steps=3,
+        min_roll_clearance_sec=0.25,
     ),
     "Oni": DifficultyPreset(
         name="Oni",
-        default_level=7,
+        default_level=8,
         allowed_steps=tuple(range(16)),
         min_step_gap=1,
         onset_percentile=36.0,
@@ -120,13 +131,35 @@ DEFAULT_DIFFICULTY_PRESETS: Dict[str, DifficultyPreset] = {
         min_roll_steps=8,
         roll_cooldown_steps=36,
         max_cluster_len=5,
-        max_gogo_cluster_len=8,
-        score_init=700,
-        score_diff=210,
-        target_don_ratio=0.56,
-        target_verse_npm=6.8,
+        max_gogo_cluster_len=9,
+        score_init=340,
+        score_diff=90,
+        target_don_ratio=0.55,
+        target_verse_npm=7.6,
         target_gogo_npm=9.6,
-        balloon_hps=9.5,
+        balloon_hps=11.0,
+        min_roll_clearance_steps=2,
+        min_roll_clearance_sec=0.18,
+    ),
+    "Edit": DifficultyPreset(
+        name="Edit",
+        default_level=9,
+        allowed_steps=tuple(range(16)),
+        min_step_gap=1,
+        onset_percentile=26.0,
+        big_note_percentile=88.0,
+        min_roll_steps=6,
+        roll_cooldown_steps=32,
+        max_cluster_len=7,
+        max_gogo_cluster_len=11,
+        score_init=280,
+        score_diff=70,
+        target_don_ratio=0.54,
+        target_verse_npm=9.8,
+        target_gogo_npm=12.6,
+        balloon_hps=13.0,
+        min_roll_clearance_steps=2,
+        min_roll_clearance_sec=0.15,
     ),
 }
 
@@ -142,6 +175,12 @@ class ChartConfig:
     stem_mode: str = "demucs"
     # Enable automatic #GOGOSTART / #GOGOEND climax sections on chorus/drops
     enable_gogo_time: bool = True
+    # Enable subtle musical #SCROLL modulation & #BARLINEOFF dramatic pauses on full-length songs
+    enable_expressive_polish: bool = True
+    # Enable Kusudama ('9'...'8') climax treats on Easy/Normal/Hard
+    enable_kusudama: bool = False
+    # Optionally emit a 5th Ura Oni (COURSE:Edit) course alongside standard courses
+    include_edit_course: bool = False
     # Sensitivity from 0.0 (sparse / strict) to 1.0 (dense / sensitive); 0.5 is balanced
     sensitivity: float = 0.5
     # Big-note accent sensitivity from 0.0 (rare) to 1.0 (frequent); 0.5 is balanced
@@ -154,6 +193,9 @@ class ChartConfig:
     level_overrides: Dict[str, int] = field(default_factory=dict)
     genre: str = "Variety"
     subdivisions_per_measure: int = 16
+    # Optional ML Transformer checkpoint override & sampling temperature
+    ml_model_path: Optional[Path] = None
+    ml_temperature: float = 0.80
 
 
 @dataclass
@@ -221,6 +263,8 @@ class AnalysisResult:
     measure_half_similarity: List[float] = field(default_factory=list)
     # Per-measure triplet detection (True when 12-step triplet grid clearly beats 16-step straight grid)
     measure_is_triplet: List[bool] = field(default_factory=list)
+    # Per-beat triplet flags (b0, b1, b2, b3) enabling per-beat 48-step poly-subdivision hybrid bars!
+    measure_beat_triplets: List[Tuple[bool, bool, bool, bool]] = field(default_factory=list)
     # Optional 12-step features for measures detected as triplets: {measure_index: [12 GridStepFeature]}
     triplet_steps: Dict[int, List[GridStepFeature]] = field(default_factory=dict)
     # Which separation backend actually ran ("demucs" or "hpss") and per-measure active layer ("vocals"/"instrumental")

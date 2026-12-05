@@ -264,6 +264,143 @@ def _detect_mid_song_bpm_drift(
     return bpm_changes, measure_starts
 
 
+def _detect_slow_intro_bpm_change(
+    tempo_env: np.ndarray,
+    perc_norm: np.ndarray,
+    rms: np.ndarray,
+    sr: int,
+    hop_length: int,
+    global_bpm: float,
+    global_phi: float,
+    duration_sec: float,
+) -> Optional[Tuple[float, float, Dict[int, float], List[float], int]]:
+    """Detect a genuine structural slow ballad/free-time intro before the main tempo kicks in
+    (e.g., A Cruel Angel's Thesis 80 -> 128 BPM).
+
+    Uses strict non-harmonic ratio (0.56..0.84) + sustained drum-entry jump + >=20% intro alignment
+    gain so constant-BPM tracks (Senbonzakura, Mesmerizer, ANiMA, 8OROCHI, etc.) NEVER false-trigger!
+    Returns (intro_bpm, intro_first_beat_sec, bpm_changes, measure_starts, num_measures) or None.
+    """
+    n_frames = len(tempo_env)
+    if duration_sec < 45.0 or global_bpm < 105.0 or n_frames < 200:
+        return None
+
+    frame_dur = hop_length / float(sr)
+    # 1. Scan [7s .. min(32s, 28% duration)] for a decisive sustained percussive/RMS drop-in
+    f_lo = int(round(7.0 / frame_dur))
+    f_hi = min(n_frames - 64, int(round(min(32.0, duration_sec * 0.28) / frame_dur)))
+    win = max(16, int(round(3.0 / frame_dur)))
+    if f_hi <= f_lo + win:
+        return None
+
+    best_f = -1
+    best_jump = 0.0
+    step_f = max(2, int(round(0.15 / frame_dur)))
+    for f in range(f_lo, f_hi, step_f):
+        pre_p = float(np.mean(perc_norm[max(0, f - win) : f])) + 1e-5
+        post_p = float(np.mean(perc_norm[f : min(n_frames, f + win * 2)]))
+        pre_r = float(np.mean(rms[max(0, f - win) : f])) + 1e-5
+        post_r = float(np.mean(rms[f : min(n_frames, f + win * 2)]))
+        p_ratio = post_p / pre_p
+        r_ratio = post_r / pre_r
+        if p_ratio >= 1.85 and r_ratio >= 1.30:
+            score = p_ratio * 0.65 + r_ratio * 0.35
+            if score > best_jump:
+                best_jump = score
+                best_f = f
+
+    if best_f < 0:
+        return None
+
+    t_drop = best_f * frame_dur
+    # 2. Measure main BPM strictly on post-drop audio & candidate slow intro BPM on [0, t_drop]
+    main_env = tempo_env[best_f:]
+    intro_env = tempo_env[:best_f]
+    if len(intro_env) < int(round(6.0 / frame_dur)) or len(main_env) < int(round(20.0 / frame_dur)):
+        return None
+
+    bpm_main, phi_main_rel = _detect_precise_bpm_and_phase(main_env, sr, hop_length, bpm_override=None)
+    if bpm_main < 105.0:
+        return None
+    beat_main = 60.0 / bpm_main
+    # Convert post-drop phase into global audio coordinates
+    phi_main_global = (t_drop + phi_main_rel) % beat_main
+
+    # Search slow intro BPMs in strictly non-harmonic band [0.56 * bpm_main .. 0.84 * bpm_main]
+    intro_norm = intro_env / (float(np.max(intro_env)) + 1e-9)
+    intro_smooth = gaussian_filter1d(intro_norm, sigma=0.85)
+    intro_times = np.arange(len(intro_smooth), dtype=np.float64) * frame_dur
+    intro_dur = len(intro_smooth) * frame_dur
+
+    lo_ibpm = max(58, int(math.floor(bpm_main * 0.56)))
+    hi_ibpm = min(140, int(math.ceil(bpm_main * 0.84)))
+    if hi_ibpm <= lo_ibpm + 2:
+        return None
+
+    # Baseline alignment score of the intro under constant bpm_main
+    main_intro_score, _, _, _, _ = _vectorized_bpm_phase_score(
+        intro_smooth, intro_times, intro_dur, bpm_main, num_phases=120
+    )
+    if main_intro_score <= 1e-6:
+        return None
+
+    best_ibpm = 0.0
+    best_iscore = -1.0
+    best_iphi = 0.0
+    for cand_bpm in range(lo_ibpm, hi_ibpm + 1, 2):
+        sc, ph, _, _, _ = _vectorized_bpm_phase_score(
+            intro_smooth, intro_times, intro_dur, float(cand_bpm), num_phases=90
+        )
+        if sc > best_iscore:
+            best_iscore = sc
+            best_ibpm = float(cand_bpm)
+            best_iphi = ph
+
+    # Fine ±2 BPM search around best_ibpm
+    fine_best_bpm = best_ibpm
+    for step_q in (0.5, 0.25):
+        lo_f_b = max(float(lo_ibpm), fine_best_bpm - 2.0 * step_q)
+        hi_f_b = min(float(hi_ibpm), fine_best_bpm + 2.0 * step_q)
+        for cand_b in np.arange(lo_f_b, hi_f_b + 1e-6, step_q):
+            sc, ph, _, _, _ = _vectorized_bpm_phase_score(
+                intro_smooth, intro_times, intro_dur, float(cand_b), num_phases=120
+            )
+            if sc > best_iscore:
+                best_iscore = sc
+                fine_best_bpm = round(float(cand_b), 2)
+                best_iphi = ph
+
+    # Require decisive >= 20% alignment superiority over bpm_main AND non-harmonic ratio
+    ratio = fine_best_bpm / bpm_main
+    if not (0.56 <= ratio <= 0.84) or best_iscore < main_intro_score * 1.20:
+        return None
+
+    # Snap main-section entry to the closest true main-BPM beat at/after t_drop
+    k_drop = int(round((t_drop - phi_main_global) / beat_main))
+    t_main_start = phi_main_global + k_drop * beat_main
+    if t_main_start < 4.0:
+        return None
+
+    # Count integer intro measures working backward from t_main_start so main section downbeat stays ZERO-DRIFT!
+    intro_m_dur = 4.0 * (60.0 / fine_best_bpm)
+    n_intro_m = max(1, int(round(t_main_start / intro_m_dur)))
+    intro_origin = t_main_start - n_intro_m * intro_m_dur
+    # If intro_origin is way too negative (> 1 full intro measure before 0.0), trim 1 intro measure
+    while intro_origin < -0.85 * intro_m_dur and n_intro_m > 1:
+        n_intro_m -= 1
+        intro_origin = t_main_start - n_intro_m * intro_m_dur
+
+    main_m_dur = 4.0 * beat_main
+    n_main_m = max(1, int(math.ceil(max(0.5, duration_sec - t_main_start) / main_m_dur)))
+    total_m = n_intro_m + n_main_m
+
+    measure_starts = [intro_origin + m * intro_m_dur for m in range(n_intro_m)] + [
+        t_main_start + m * main_m_dur for m in range(n_main_m)
+    ]
+    bpm_changes = {n_intro_m: round(bpm_main, 2)}
+    return round(fine_best_bpm, 2), round(intro_origin, 4), bpm_changes, measure_starts, total_m
+
+
 def _detect_first_beat_sec(
     onset_env: np.ndarray,
     rms: np.ndarray,
@@ -727,19 +864,21 @@ def _detect_triplet_measures(
     snare_norm: np.ndarray,
     melody_bright_arr: np.ndarray,
     frame_dur: float,
-) -> Tuple[List[bool], Dict[int, List[GridStepFeature]]]:
-    """Compare onset quantization error on a 16-step straight grid vs a 12-step triplet grid per measure.
+) -> Tuple[List[bool], List[Tuple[bool, bool, bool, bool]], Dict[int, List[GridStepFeature]]]:
+    """Compare onset quantization error on a 16-step straight grid vs a 12-step triplet grid per measure AND per beat.
 
-    Only marks a measure as triplet (12-step) when it has >= 4 peaks AND the 12-step grid clearly
-    beats the 16-step grid by >= 28% lower quantization error (e.g., waltzes, shuffles, triplet runs).
+    Detects:
+      - Full-bar triplets (all 4 beats triplet -> crisp 12-step bar)
+      - Per-beat triplets (1..3 beats triplet -> authentic 48-step poly-subdivision hybrid bar like ANiMA / Night of Knights!)
     """
     num_measures = len(measure_starts)
     n_frames = len(combined_onset)
     is_triplet: List[bool] = [False] * num_measures
+    beat_triplets: List[Tuple[bool, bool, bool, bool]] = [(False, False, False, False)] * num_measures
     triplet_steps: Dict[int, List[GridStepFeature]] = {}
 
     if len(peak_times) == 0 or num_measures == 0:
-        return is_triplet, triplet_steps
+        return is_triplet, beat_triplets, triplet_steps
 
     for m in range(num_measures):
         t0 = measure_starts[m]
@@ -748,23 +887,56 @@ def _detect_triplet_measures(
         lo_i = int(np.searchsorted(peak_times, t0, side="left"))
         hi_i = int(np.searchsorted(peak_times, t1, side="left"))
         m_peaks = peak_times[lo_i:hi_i]
-        if len(m_peaks) < 4:
+        if len(m_peaks) < 3:
             continue
 
         rel = (m_peaks - t0) / m_dur
         err_16 = np.abs(rel * 16.0 - np.round(rel * 16.0)) / 16.0
         err_12 = np.abs(rel * 12.0 - np.round(rel * 12.0)) / 12.0
 
-        # Ensure at least 2 peaks fall specifically on triplet-only positions (not shared quarter beats 0, 1/4, 2/4, 3/4)
         triplet_slots = np.round(rel * 12.0).astype(int) % 12
         non_quarter_triplets = int(np.sum((triplet_slots % 3) != 0))
-        if non_quarter_triplets < 2:
+        if non_quarter_triplets < 1:
             continue
 
         mean_16 = float(np.mean(err_16))
         mean_12 = float(np.mean(err_12))
-        if mean_12 < mean_16 * 0.70 and mean_12 < (0.14 / 12.0):
+        whole_bar_triplet = (
+            len(m_peaks) >= 4
+            and non_quarter_triplets >= 3
+            and mean_12 < mean_16 * 0.76
+            and mean_12 < (0.22 / 12.0)
+        )
+
+        # Evaluate each of the 4 beats independently for per-beat 48-step poly-subdivision!
+        b_flags = [False, False, False, False]
+        if whole_bar_triplet:
+            b_flags = [True, True, True, True]
+        else:
+            for b in range(4):
+                b_lo = b * 0.25
+                b_hi = (b + 1) * 0.25
+                b_mask = (rel >= b_lo) & (rel < b_hi)
+                if int(np.sum(b_mask)) < 2:
+                    continue
+                rel_b = (rel[b_mask] - b_lo) * 4.0  # in [0, 1) within this beat
+                e12_b = np.abs(rel_b * 3.0 - np.round(rel_b * 3.0)) / 3.0
+                e16_b = np.abs(rel_b * 4.0 - np.round(rel_b * 4.0)) / 4.0
+                # Non-downbeat triplet peaks must land cleanly near 1/3 or 2/3 of the beat
+                trip_only_mask = (np.abs(rel_b - (1.0 / 3.0)) <= 0.068) | (np.abs(rel_b - (2.0 / 3.0)) <= 0.068)
+                n_trip_only = int(np.sum(trip_only_mask))
+                if n_trip_only < 1:
+                    continue
+                me12 = float(np.mean(e12_b))
+                me16 = float(np.mean(e16_b))
+                to_e12 = float(np.mean(e12_b[trip_only_mask]))
+                to_e16 = float(np.mean(e16_b[trip_only_mask]))
+                if me12 < me16 * 0.62 and me12 < 0.058 and to_e12 < to_e16 * 0.58:
+                    b_flags[b] = True
+
+        if whole_bar_triplet or any(b_flags):
             is_triplet[m] = True
+            beat_triplets[m] = (b_flags[0], b_flags[1], b_flags[2], b_flags[3])
             step_dur_12 = m_dur / 12.0
             half_win = max(1, int(round((0.42 * step_dur_12) / frame_dur)))
             m_steps: List[GridStepFeature] = []
@@ -814,7 +986,7 @@ def _detect_triplet_measures(
                 )
             triplet_steps[m] = m_steps
 
-    return is_triplet, triplet_steps
+    return is_triplet, beat_triplets, triplet_steps
 
 
 def analyze_audio(
@@ -1023,20 +1195,35 @@ def analyze_audio(
     step_dur_default = measure_dur / float(subdivisions)
     frame_dur = HOP_LENGTH / float(sr)
 
-    # Allow negative grid_origin (positive TJA OFFSET:) so 2-3 beat pickups pad Measure 0 cleanly while
-    # locking Bar 1 and all subsequent bar lines strictly to the true detected Beat 1 downbeat!
-    grid_origin = -offset_sec
-    remaining = max(step_dur_default, duration_sec - grid_origin)
-    num_measures = max(1, int(math.ceil(remaining / measure_dur)))
-
-    # Detect mid-song tempo drift (emits #BPMCHANGE only if live/acoustic recording genuinely drifts >28ms)
+    # Check for a genuine structural slow ballad intro (e.g., 80 -> 128 BPM) before building constant grid
+    slow_intro = None
     if config.bpm_override is None:
-        measure_bpm_changes, measure_starts = _detect_mid_song_bpm_drift(
-            tempo_env, sr, HOP_LENGTH, bpm, grid_origin, num_measures
+        slow_intro = _detect_slow_intro_bpm_change(
+            tempo_env, perc_norm, rms, sr, HOP_LENGTH, bpm, beat_phi, duration_sec
         )
+
+    if slow_intro is not None:
+        bpm, first_beat_sec, measure_bpm_changes, measure_starts, num_measures = slow_intro
+        offset_sec = calculate_tja_offset(first_beat_sec, config.offset_adjust_sec)
+        beat_dur = 60.0 / bpm
+        measure_dur = 4.0 * beat_dur
+        if config.offset_adjust_sec != 0.0:
+            measure_starts = [t + config.offset_adjust_sec for t in measure_starts]
     else:
-        measure_bpm_changes = {}
-        measure_starts = [grid_origin + m * measure_dur for m in range(num_measures)]
+        # Allow negative grid_origin (positive TJA OFFSET:) so 2-3 beat pickups pad Measure 0 cleanly while
+        # locking Bar 1 and all subsequent bar lines strictly to the true detected Beat 1 downbeat!
+        grid_origin = -offset_sec
+        remaining = max(step_dur_default, duration_sec - grid_origin)
+        num_measures = max(1, int(math.ceil(remaining / measure_dur)))
+
+        # Detect mid-song tempo drift (emits #BPMCHANGE only if live/acoustic recording genuinely drifts >28ms)
+        if config.bpm_override is None:
+            measure_bpm_changes, measure_starts = _detect_mid_song_bpm_drift(
+                tempo_env, sr, HOP_LENGTH, bpm, grid_origin, num_measures
+            )
+        else:
+            measure_bpm_changes = {}
+            measure_starts = [grid_origin + m * measure_dur for m in range(num_measures)]
 
     # Build exact per-step timestamps respecting any #BPMCHANGE corrections
     step_times: List[float] = []
@@ -1199,7 +1386,7 @@ def analyze_audio(
     sim_refs, sim_scores, phrase_group_ids, half_sims = _compute_measure_similarities_and_groups(
         steps, chroma, mfcc, measure_active_layers, num_measures, subdivisions, measure_starts, measure_dur, frame_dur
     )
-    measure_is_triplet, triplet_steps = _detect_triplet_measures(
+    measure_is_triplet, measure_beat_triplets, triplet_steps = _detect_triplet_measures(
         peak_times=peak_times,
         measure_starts=measure_starts,
         measure_durs=measure_durs,
@@ -1258,6 +1445,7 @@ def analyze_audio(
         phrase_group_ids=phrase_group_ids,
         measure_half_similarity=half_sims,
         measure_is_triplet=measure_is_triplet,
+        measure_beat_triplets=measure_beat_triplets,
         triplet_steps=triplet_steps,
         stem_backend=stem_backend,
         measure_active_layers=measure_active_layers,

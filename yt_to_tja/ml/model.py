@@ -1,0 +1,655 @@
+"""Beat-Aligned Bidirectional Audio Encoder + Causal Autoregressive Chart Decoder (RoPE + SwiGLU + FlashAttention)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from yt_to_tja.ml import (
+    AUDIO_FEAT_DIM,
+    MAX_LEVEL,
+    NUM_COURSES,
+    NUM_GENRES,
+    NUM_NOTE_CLASSES,
+    TICKS_PER_BEAT,
+    TOK_BALLOON_START,
+    TOK_BIG_DON,
+    TOK_BIG_KA,
+    TOK_BIG_ROLL_START,
+    TOK_BOS,
+    TOK_DON,
+    TOK_EMPTY,
+    TOK_KA,
+    TOK_ROLL_CONT,
+    TOK_ROLL_END,
+    TOK_ROLL_START,
+    VOCAB_SIZE,
+)
+
+
+@dataclass
+class ModelConfig:
+    audio_dim: int = AUDIO_FEAT_DIM
+    d_model: int = 384
+    n_heads: int = 6
+    enc_layers: int = 4
+    dec_layers: int = 6
+    ff_dim: int = 1024
+    dropout: float = 0.10
+    max_train_len: int = 1536  # 32 measures of 4/4 (128 beats, ~50s)
+    max_rope_len: int = 16384
+
+    def to_dict(self) -> Dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict) -> "ModelConfig":
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        norm_x = x.float().pow(2).mean(dim=-1, keepdim=True)
+        out = x.float() * torch.rsqrt(norm_x + self.eps)
+        return (out * self.weight.float()).to(x.dtype)
+
+
+class RotaryEmbedding(nn.Module):
+    """Precomputed 1D RoPE table supporting arbitrary offset slicing for KV-cached decoding."""
+
+    def __init__(self, head_dim: int, max_len: int = 16384, theta: float = 10000.0) -> None:
+        super().__init__()
+        inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+        t = torch.arange(max_len, dtype=torch.float32)
+        freqs = torch.outer(t, inv_freq)  # [max_len, head_dim // 2]
+        self.register_buffer("cos_cached", freqs.cos(), persistent=False)
+        self.register_buffer("sin_cached", freqs.sin(), persistent=False)
+
+    def forward(self, x: torch.Tensor, offset: int = 0) -> torch.Tensor:
+        # x: [B, H, T, D]
+        T = x.shape[2]
+        cos = self.cos_cached[offset : offset + T].to(x.dtype)[None, None, :, :]
+        sin = self.sin_cached[offset : offset + T].to(x.dtype)[None, None, :, :]
+        x1 = x[..., 0::2]
+        x2 = x[..., 1::2]
+        out1 = x1 * cos - x2 * sin
+        out2 = x1 * sin + x2 * cos
+        return torch.stack((out1, out2), dim=-1).flatten(-2)
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, d_model: int, ff_dim: int, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.w12 = nn.Linear(d_model, ff_dim * 2, bias=False)
+        self.w3 = nn.Linear(ff_dim, d_model, bias=False)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x1, x2 = self.w12(x).chunk(2, dim=-1)
+        return self.drop(self.w3(F.silu(x1) * x2))
+
+
+class TransformerBlock(nn.Module):
+    """Pre-norm RoPE Transformer block supporting both bidirectional (encoder) and causal KV-cached (decoder) modes."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        ff_dim: int,
+        dropout: float = 0.1,
+        is_causal: bool = False,
+        use_cond_film: bool = False,
+    ) -> None:
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.is_causal = is_causal
+        self.dropout = dropout
+        self.use_cond_film = use_cond_film
+
+        self.norm1 = RMSNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.proj = nn.Linear(d_model, d_model, bias=False)
+        self.attn_drop = nn.Dropout(dropout)
+
+        self.norm2 = RMSNorm(d_model)
+        self.ffn = SwiGLU(d_model, ff_dim, dropout=dropout)
+
+        if use_cond_film:
+            # Lightweight FiLM modulation from course/level/genre conditioning
+            self.film = nn.Linear(d_model, 2 * d_model)
+            nn.init.zeros_(self.film.weight)
+            nn.init.zeros_(self.film.bias)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: RotaryEmbedding,
+        cond: Optional[torch.Tensor] = None,
+        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        pos_offset: int = 0,
+        kv_window: int = 1536,
+    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+        B, T, C = x.shape
+
+        h = self.norm1(x)
+        if self.use_cond_film and cond is not None:
+            scale, shift = self.film(cond).chunk(2, dim=-1)
+            h = h * (1.0 + scale) + shift
+
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        q = q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+
+        q = rope(q, offset=pos_offset)
+        k = rope(k, offset=pos_offset)
+
+        new_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        if kv_cache is not None:
+            k_prev, v_prev = kv_cache
+            k = torch.cat([k_prev, k], dim=2)
+            v = torch.cat([v_prev, v], dim=2)
+            if k.shape[2] > kv_window:
+                k = k[:, :, -kv_window:, :]
+                v = v[:, :, -kv_window:, :]
+            new_cache = (k, v)
+            # Single-step or chunk with cached past: no causal mask needed when T == 1
+            attn_out = F.scaled_dot_product_attention(
+                q, k, v,
+                dropout_p=0.0,
+                is_causal=(self.is_causal and T > 1),
+            )
+        else:
+            attn_out = F.scaled_dot_product_attention(
+                q, k, v,
+                dropout_p=self.dropout if self.training else 0.0,
+                is_causal=self.is_causal,
+            )
+
+        attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, C)
+        x = x + self.attn_drop(self.proj(attn_out))
+        x = x + self.ffn(self.norm2(x))
+        return x, new_cache
+
+
+class TaikoChartTransformer(nn.Module):
+    """Hybrid Bidirectional Audio Encoder + 1-to-1 Aligned Causal Chart Decoder."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.d_model
+        head_dim = d // cfg.n_heads
+        self.rope = RotaryEmbedding(head_dim, max_len=cfg.max_rope_len)
+
+        # --- Audio + Metrical Frontend ---
+        self.audio_proj = nn.Linear(cfg.audio_dim, d)
+        self.audio_conv = nn.Conv1d(d, d, kernel_size=5, padding=2, groups=d)
+        self.audio_conv_proj = nn.Linear(d, d)
+
+        self.tib_emb = nn.Embedding(TICKS_PER_BEAT, d)
+        self.bim_emb = nn.Embedding(8, d)
+        self.mm4_emb = nn.Embedding(4, d)
+        self.cont_proj = nn.Linear(3, d)  # [log2(bpm/120), meas_len/48 - 1, song_progress]
+        self.enc_in_drop = nn.Dropout(cfg.dropout)
+
+        self.enc_blocks = nn.ModuleList(
+            [
+                TransformerBlock(d, cfg.n_heads, cfg.ff_dim, dropout=cfg.dropout, is_causal=False)
+                for _ in range(cfg.enc_layers)
+            ]
+        )
+        self.enc_norm = RMSNorm(d)
+
+        # Auxiliary song-level Go-Go Time predictor from bidirectional audio encoder
+        self.gogo_head = nn.Linear(d, 1)
+
+        # --- Conditioning & Causal Chart Decoder ---
+        self.course_emb = nn.Embedding(NUM_COURSES, d)
+        self.level_emb = nn.Embedding(MAX_LEVEL, d)
+        self.genre_emb = nn.Embedding(NUM_GENRES, d)
+        self.cond_norm = RMSNorm(d)
+
+        self.tok_emb = nn.Embedding(VOCAB_SIZE, d)
+        self.dec_in_drop = nn.Dropout(cfg.dropout)
+
+        self.dec_blocks = nn.ModuleList(
+            [
+                TransformerBlock(
+                    d,
+                    cfg.n_heads,
+                    cfg.ff_dim,
+                    dropout=cfg.dropout,
+                    is_causal=True,
+                    use_cond_film=True,
+                )
+                for _ in range(cfg.dec_layers)
+            ]
+        )
+        self.dec_norm = RMSNorm(d)
+        self.note_head = nn.Linear(d, NUM_NOTE_CLASSES)
+
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.normal_(m.weight, mean=0.0, std=0.02)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.Embedding):
+                nn.init.normal_(m.weight, mean=0.0, std=0.02)
+        # Re-zero FiLM layers so conditioning starts as identity
+        for blk in self.dec_blocks:
+            if blk.use_cond_film:
+                nn.init.zeros_(blk.film.weight)
+                nn.init.zeros_(blk.film.bias)
+
+    def encode_audio(
+        self,
+        audio_feats: torch.Tensor,     # [B, T, 196]
+        tick_in_beat: torch.Tensor,    # [B, T] long
+        beat_in_meas: torch.Tensor,    # [B, T] long
+        meas_mod4: torch.Tensor,       # [B, T] long
+        cont_feats: torch.Tensor,      # [B, T, 3] float
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run bidirectional audio encoder; returns (enc_out [B, T, D], gogo_logits [B, T])."""
+        x = self.audio_proj(audio_feats)
+        # Local depthwise conv across +/- 2 ticks for tight onset & timbre envelope perception
+        x = x + self.audio_conv_proj(F.silu(self.audio_conv(x.transpose(1, 2)).transpose(1, 2)))
+        x = (
+            x
+            + self.tib_emb(tick_in_beat)
+            + self.bim_emb(beat_in_meas)
+            + self.mm4_emb(meas_mod4)
+            + self.cont_proj(cont_feats)
+        )
+        x = self.enc_in_drop(x)
+
+        for blk in self.enc_blocks:
+            x, _ = blk(x, self.rope, pos_offset=0)
+        enc_out = self.enc_norm(x)
+        gogo_logits = self.gogo_head(enc_out).squeeze(-1)
+        return enc_out, gogo_logits
+
+    @torch.no_grad()
+    def encode_audio_long(
+        self,
+        audio_feats: torch.Tensor,     # [1, T, 196]
+        tick_in_beat: torch.Tensor,    # [1, T]
+        beat_in_meas: torch.Tensor,    # [1, T]
+        meas_mod4: torch.Tensor,       # [1, T]
+        cont_feats: torch.Tensor,      # [1, T, 3]
+        win_len: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Encode arbitrarily long songs via Hann-blended overlapping windows (always in-distribution)."""
+        win = win_len or self.cfg.max_train_len
+        T = audio_feats.shape[1]
+        if T <= win:
+            return self.encode_audio(audio_feats, tick_in_beat, beat_in_meas, meas_mod4, cont_feats)
+
+        stride = win // 2
+        device = audio_feats.device
+        dtype = audio_feats.dtype
+        enc_acc = torch.zeros((1, T, self.cfg.d_model), device=device, dtype=torch.float32)
+        gogo_acc = torch.zeros((1, T), device=device, dtype=torch.float32)
+        weight_acc = torch.zeros((1, T), device=device, dtype=torch.float32)
+
+        starts = list(range(0, max(1, T - win + 1), stride))
+        if starts[-1] + win < T:
+            starts.append(max(0, T - win))
+
+        for s in starts:
+            e = min(T, s + win)
+            L = e - s
+            enc_w, gogo_w = self.encode_audio(
+                audio_feats[:, s:e],
+                tick_in_beat[:, s:e],
+                beat_in_meas[:, s:e],
+                meas_mod4[:, s:e],
+                cont_feats[:, s:e],
+            )
+            # Raised cosine blend window (keeps full weight at song start/end)
+            w = torch.hann_window(L, periodic=False, device=device, dtype=torch.float32).clamp_min(0.05)
+            if s == 0:
+                w[: L // 2] = 1.0
+            if e == T:
+                w[L // 2 :] = 1.0
+
+            enc_acc[:, s:e] += enc_w.float() * w[None, :, None]
+            gogo_acc[:, s:e] += gogo_w.float() * w[None, :]
+            weight_acc[:, s:e] += w[None, :]
+
+        enc_out = (enc_acc / weight_acc.clamp_min(1e-6)[:, :, None]).to(dtype)
+        gogo_logits = (gogo_acc / weight_acc.clamp_min(1e-6)).to(dtype)
+        return enc_out, gogo_logits
+
+    def build_cond(
+        self,
+        course_id: torch.Tensor,  # [B]
+        level: torch.Tensor,      # [B] (1..10)
+        genre_id: torch.Tensor,   # [B]
+    ) -> torch.Tensor:
+        lvl_idx = (level - 1).clamp(0, MAX_LEVEL - 1)
+        c = self.course_emb(course_id) + self.level_emb(lvl_idx) + self.genre_emb(genre_id)
+        return self.cond_norm(c).unsqueeze(1)  # [B, 1, D]
+
+    def forward(
+        self,
+        audio_feats: torch.Tensor,
+        tick_in_beat: torch.Tensor,
+        beat_in_meas: torch.Tensor,
+        meas_mod4: torch.Tensor,
+        cont_feats: torch.Tensor,
+        prev_tokens: torch.Tensor,  # [B, T] long in 0..10
+        course_id: torch.Tensor,    # [B] long
+        level: torch.Tensor,        # [B] long (1..10)
+        genre_id: torch.Tensor,     # [B] long
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Full parallel teacher-forced forward pass; returns (note_logits [B, T, 10], gogo_logits [B, T])."""
+        enc_out, gogo_logits = self.encode_audio(audio_feats, tick_in_beat, beat_in_meas, meas_mod4, cont_feats)
+        cond = self.build_cond(course_id, level, genre_id)
+
+        x = self.dec_in_drop(enc_out + self.tok_emb(prev_tokens) + cond)
+        for blk in self.dec_blocks:
+            x, _ = blk(x, self.rope, cond=cond, pos_offset=0)
+        note_logits = self.note_head(self.dec_norm(x))
+        return note_logits, gogo_logits
+
+    @torch.no_grad()
+    def generate(
+        self,
+        enc_out: torch.Tensor,       # [B, T, D] (can broadcast B=4 difficulties at once!)
+        tick_in_beat: torch.Tensor,  # [T] long
+        course_id: torch.Tensor,     # [B] long
+        level: torch.Tensor,         # [B] long (1..10)
+        genre_id: torch.Tensor,      # [B] long
+        temperature: float = 0.85,
+        top_p: float = 0.92,
+        density_bias: float = 0.0,
+        big_note_bias: float = 0.0,
+        roll_bias: float = 0.0,
+        allow_48th_ticks: bool = False,
+        ergonomic_constraints: bool = True,
+        gogo_tick_mask: Optional[torch.Tensor] = None,
+        seed: Optional[int] = 42,
+    ) -> torch.Tensor:
+        """Batched KV-cached autoregressive generation with legal-roll and Taiko ergonomic constraints.
+
+        Returns:
+            tokens: [B, T] int64 tensor in 0..9 (valid Taiko token sequence).
+        """
+        B, T, D = enc_out.shape
+        device = enc_out.device
+        kv_window = self.cfg.max_train_len
+
+        cond = self.build_cond(course_id, level, genre_id)  # [B, 1, D]
+        caches: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = [
+            (
+                torch.empty((B, self.cfg.n_heads, 0, D // self.cfg.n_heads), device=device, dtype=enc_out.dtype),
+                torch.empty((B, self.cfg.n_heads, 0, D // self.cfg.n_heads), device=device, dtype=enc_out.dtype),
+            )
+            for _ in self.dec_blocks
+        ]
+
+        gen = torch.Generator(device=device)
+        if seed is not None:
+            gen.manual_seed(seed)
+
+        prev_tok = torch.full((B,), TOK_BOS, device=device, dtype=torch.long)
+        out_tokens = torch.zeros((B, T), device=device, dtype=torch.long)
+
+        in_roll = [False] * B
+        roll_len = [0] * B
+        post_roll_cooldown = [0] * B
+        between_roll_cooldown = [0] * B  # Minimum bars between consecutive rolls/balloons
+        post_big_cooldown = [0] * B
+        last_color = [-1] * B          # 0 = Don, 1 = Ka, -1 = none
+        last_hit_tick = [-999] * B
+        alt_chain = [0] * B
+        run16_len = [0] * B
+
+        # Anti-repetition tracking across completed 48-tick measures (catches 1-bar and 2-bar loops)
+        completed_bars: List[List[List[int]]] = [[] for _ in range(B)]
+        cur_bar: List[List[int]] = [[] for _ in range(B)]
+        rep_ref_bar: List[Optional[List[int]]] = [None] * B
+        rep_penalty = [0.0] * B
+
+        tib_cpu = tick_in_beat.detach().cpu().tolist()
+        cid_cpu = course_id.detach().cpu().tolist()
+        gogo_cpu = gogo_tick_mask.detach().cpu().tolist() if gogo_tick_mask is not None else None
+
+        # Course-indexed Taiko ergonomics: (Easy, Normal, Hard, Oni, Edit)
+        alt_caps = (5, 5, 6, 7, 9)
+        roll_cooldowns = (11, 11, 5, 5, 5)          # 11 -> >=12 ticks (1.0b); 5 -> >=6 ticks (0.5b)
+        min_roll_spacing = (192, 192, 240, 240, 240)  # >= 4-5 measures between consecutive rolls/balloons
+        max_roll_lens = (48, 48, 48, 48, 48)        # Cap single roll at 1 full bar (4 beats)
+        max_bar_repeats = (3, 2, 2, 2, 2)
+        gogo_density_boosts = (0.15, 0.20, 0.25, 0.38, 0.42)
+
+        # 48th-only sub-ticks not part of straight 16ths (0,3,6,9) or 24th triplets (0,2,4,6,8,10)
+        odd_48th_ticks = {1, 5, 7, 11}
+        neg_inf = -1e9
+
+        for t in range(T):
+            pos_in_bar = t % 48
+            if ergonomic_constraints and t > 0 and pos_in_bar == 0:
+                for b in range(B):
+                    if len(cur_bar[b]) == 48:
+                        completed_bars[b].append(cur_bar[b])
+                    cur_bar[b] = []
+                    bars = completed_bars[b]
+                    rep_ref_bar[b] = None
+                    rep_penalty[b] = 0.0
+                    if not bars:
+                        continue
+                    cid = min(int(cid_cpu[b]), 4)
+                    last_b = bars[-1]
+                    has_hits = any(1 <= tk <= 4 for tk in last_b)
+                    if not has_hits:
+                        continue
+                    # Detect 1-bar loop streak
+                    streak1 = 1
+                    for k in range(len(bars) - 2, max(-1, len(bars) - 9), -1):
+                        if bars[k] == last_b:
+                            streak1 += 1
+                        else:
+                            break
+                    # Detect 2-bar A-B-A-B loop streak
+                    streak2 = 0
+                    if len(bars) >= 4 and bars[-1] == bars[-3] and bars[-2] == bars[-4]:
+                        streak2 = 2
+                        idx_k = len(bars) - 5
+                        while idx_k >= 1 and bars[idx_k] == bars[-1] and bars[idx_k - 1] == bars[-2]:
+                            streak2 += 1
+                            idx_k -= 2
+
+                    thresh = max_bar_repeats[cid]
+                    if streak1 >= thresh:
+                        rep_ref_bar[b] = last_b
+                        rep_penalty[b] = min(2.6, 0.9 + 0.45 * (streak1 - thresh + 1))
+                    elif streak2 >= 2:
+                        rep_ref_bar[b] = bars[-2]
+                        rep_penalty[b] = min(2.4, 0.9 + 0.50 * (streak2 - 1))
+
+            x = enc_out[:, t : t + 1, :] + self.tok_emb(prev_tok).unsqueeze(1) + cond
+            for li, blk in enumerate(self.dec_blocks):
+                x, caches[li] = blk(
+                    x,
+                    self.rope,
+                    cond=cond,
+                    kv_cache=caches[li],
+                    pos_offset=t,
+                    kv_window=kv_window,
+                )
+            logits = self.note_head(self.dec_norm(x)).squeeze(1).float()  # [B, 10]
+
+            # User-tunable sensitivity biases
+            if density_bias != 0.0:
+                logits[:, TOK_DON : TOK_BIG_KA + 1] += density_bias
+            if ergonomic_constraints and gogo_cpu is not None and gogo_cpu[t]:
+                for b in range(B):
+                    boost = gogo_density_boosts[min(int(cid_cpu[b]), 4)]
+                    logits[b, TOK_DON : TOK_BIG_KA + 1] += boost
+            if big_note_bias != 0.0:
+                logits[:, TOK_BIG_DON : TOK_BIG_KA + 1] += big_note_bias
+            if roll_bias != 0.0:
+                logits[:, TOK_ROLL_START : TOK_BALLOON_START + 1] += roll_bias
+
+            tib = tib_cpu[t]
+            near_end = t >= T - 18
+
+            # Strict legal-state & Taiko ergonomic masking per batch item
+            for b in range(B):
+                cid = min(int(cid_cpu[b]), 4)
+                if in_roll[b]:
+                    # Inside an active roll/balloon: ONLY TOK_ROLL_CONT (9) or TOK_ROLL_END (8)
+                    logits[b, 0:8] = neg_inf
+                    max_rl = max_roll_lens[cid] if ergonomic_constraints else 96
+                    if t == T - 1:
+                        logits[b, TOK_ROLL_CONT] = neg_inf
+                    elif roll_len[b] >= max_rl and (not ergonomic_constraints or tib % 3 == 0):
+                        logits[b, TOK_ROLL_CONT] = neg_inf
+                    elif roll_len[b] < 12:  # At least 1 quarter-beat minimum roll length
+                        logits[b, TOK_ROLL_END] = neg_inf
+                    elif ergonomic_constraints and (tib % 3 != 0):
+                        # Snap roll endings cleanly to 16th-note boundaries (no tick-47 barline glitches)
+                        logits[b, TOK_ROLL_END] = neg_inf
+                else:
+                    # Outside a roll: TOK_ROLL_END (8) and TOK_ROLL_CONT (9) are illegal
+                    logits[b, TOK_ROLL_END] = neg_inf
+                    logits[b, TOK_ROLL_CONT] = neg_inf
+                    if near_end or (ergonomic_constraints and between_roll_cooldown[b] > 0):
+                        logits[b, TOK_ROLL_START : TOK_BALLOON_START + 1] = neg_inf
+                    if post_roll_cooldown[b] > 0:
+                        logits[b, 1:8] = neg_inf
+                    elif ergonomic_constraints and post_big_cooldown[b] > 0:
+                        logits[b, 1:8] = neg_inf
+                    elif (not allow_48th_ticks) and (tib in odd_48th_ticks):
+                        logits[b, 1:8] = neg_inf
+                    elif ergonomic_constraints:
+                        gap = t - last_hit_tick[b]
+                        # 1. Anti-ping-pong penalty & hard cap (prevents 30-57 note D-K-D-K collapse)
+                        if last_color[b] != -1 and gap <= 13:
+                            opp_toks = (TOK_KA, TOK_BIG_KA) if last_color[b] == 0 else (TOK_DON, TOK_BIG_DON)
+                            cap = alt_caps[cid]
+                            if alt_chain[b] >= cap:
+                                logits[b, opp_toks[0]] = neg_inf
+                                logits[b, opp_toks[1]] = neg_inf
+                            elif alt_chain[b] == cap - 1:
+                                logits[b, opp_toks[0]] -= 3.2
+                                logits[b, opp_toks[1]] -= 3.2
+                            elif alt_chain[b] == cap - 2:
+                                logits[b, opp_toks[0]] -= 1.2
+                                logits[b, opp_toks[1]] -= 1.2
+
+                        # 2. Hard 16th-note single-color & 3-note max cluster discipline
+                        if cid == 2 and gap == 3:
+                            if run16_len[b] >= 3:
+                                logits[b, TOK_DON : TOK_BIG_KA + 1] = neg_inf
+                            elif last_color[b] != -1:
+                                opp_toks = (TOK_KA, TOK_BIG_KA) if last_color[b] == 0 else (TOK_DON, TOK_BIG_DON)
+                                logits[b, opp_toks[0]] = neg_inf
+                                logits[b, opp_toks[1]] = neg_inf
+
+                        # 3. Prevent Big Notes buried inside running 8th/16th streams on Hard/Oni/Edit
+                        if cid >= 2 and pos_in_bar != 0 and gap <= 6:
+                            logits[b, TOK_BIG_DON] -= 3.5
+                            logits[b, TOK_BIG_KA] -= 3.5
+
+                        # 4. Anti-measure-repetition nudge on clean musical grid positions
+                        #    (also dampens roll tokens equally so repetition relief never spills into roll spam)
+                        ref_bar = rep_ref_bar[b]
+                        if ref_bar is not None and rep_penalty[b] > 0.0:
+                            ref_tk = ref_bar[pos_in_bar]
+                            if 1 <= ref_tk <= 4:
+                                logits[b, ref_tk] -= rep_penalty[b]
+                                logits[b, TOK_ROLL_START : TOK_BALLOON_START + 1] -= rep_penalty[b]
+                            elif ref_tk == TOK_EMPTY:
+                                if (cid == 0 and pos_in_bar in (0, 12, 24, 36)) or (
+                                    cid == 1 and pos_in_bar % 6 == 0
+                                ) or (cid >= 2 and pos_in_bar % 6 == 0):
+                                    logits[b, TOK_EMPTY] -= rep_penalty[b] * 0.55
+                                    logits[b, TOK_ROLL_START : TOK_BALLOON_START + 1] -= rep_penalty[b] * 0.55
+
+            if temperature <= 1e-4:
+                next_tok = torch.argmax(logits, dim=-1)
+            else:
+                scaled = logits / max(1e-4, temperature)
+                probs = F.softmax(scaled, dim=-1)
+                if 0.0 < top_p < 1.0:
+                    sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)
+                    cum_probs = torch.cumsum(sorted_probs, dim=-1)
+                    remove = cum_probs > top_p
+                    remove[:, 1:] = remove[:, :-1].clone()
+                    remove[:, 0] = False
+                    sorted_probs = sorted_probs.masked_fill(remove, 0.0)
+                    sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                    sampled_rel = torch.multinomial(sorted_probs, num_samples=1, generator=gen).squeeze(-1)
+                    next_tok = sorted_idx.gather(1, sampled_rel.unsqueeze(1)).squeeze(1)
+                else:
+                    next_tok = torch.multinomial(probs, num_samples=1, generator=gen).squeeze(-1)
+
+            out_tokens[:, t] = next_tok
+            prev_tok = next_tok
+
+            toks_cpu = next_tok.detach().cpu().tolist()
+            for b in range(B):
+                tk = toks_cpu[b]
+                cid = min(int(cid_cpu[b]), 4)
+                cur_bar[b].append(tk)
+                if in_roll[b]:
+                    if tk == TOK_ROLL_END:
+                        in_roll[b] = False
+                        roll_len[b] = 0
+                        post_roll_cooldown[b] = roll_cooldowns[cid] if ergonomic_constraints else 6
+                        between_roll_cooldown[b] = min_roll_spacing[cid] if ergonomic_constraints else 0
+                        last_color[b] = -1
+                        alt_chain[b] = 0
+                        run16_len[b] = 0
+                    else:
+                        roll_len[b] += 1
+                else:
+                    if post_roll_cooldown[b] > 0:
+                        post_roll_cooldown[b] -= 1
+                    if between_roll_cooldown[b] > 0:
+                        between_roll_cooldown[b] -= 1
+                    if post_big_cooldown[b] > 0:
+                        post_big_cooldown[b] -= 1
+                    if tk in (TOK_ROLL_START, TOK_BIG_ROLL_START, TOK_BALLOON_START):
+                        in_roll[b] = True
+                        roll_len[b] = 1
+                        last_color[b] = -1
+                        alt_chain[b] = 0
+                        run16_len[b] = 0
+                    elif tk in (TOK_DON, TOK_KA, TOK_BIG_DON, TOK_BIG_KA):
+                        col = 0 if tk in (TOK_DON, TOK_BIG_DON) else 1
+                        gap = t - last_hit_tick[b]
+                        if last_color[b] != -1 and col != last_color[b] and gap <= 13:
+                            alt_chain[b] += 1
+                        else:
+                            alt_chain[b] = 1
+                        if gap <= 3:
+                            run16_len[b] += 1
+                        else:
+                            run16_len[b] = 1
+                        last_color[b] = col
+                        last_hit_tick[b] = t
+                        if tk in (TOK_BIG_DON, TOK_BIG_KA):
+                            post_big_cooldown[b] = 5  # Clean >=0.5b breather after big note
+
+        return out_tokens

@@ -70,14 +70,28 @@ def run_pipeline(
     )
     metadata.duration_sec = analysis.duration_sec
 
-    if progress_callback:
-        progress_callback(0.82, "Generating multi-difficulty OpenTaiko / TJAPlayer3 chart.tja...")
+    if config.chart_style == "ML Transformer":
+        if progress_callback:
+            progress_callback(0.82, "Generating multi-difficulty chart.tja with ML Transformer...")
+        from yt_to_tja.ml.inference import generate_tja_ml
 
-    tja_content, course_stats = generate_tja(
-        metadata=metadata,
-        analysis=analysis,
-        config=config,
-    )
+        tja_content, course_stats = generate_tja_ml(
+            audio_path=audio_path,
+            metadata=metadata,
+            analysis=analysis,
+            config=config,
+            model_path=config.ml_model_path,
+            temperature=config.ml_temperature,
+        )
+    else:
+        if progress_callback:
+            progress_callback(0.82, "Generating multi-difficulty OpenTaiko / TJAPlayer3 chart.tja...")
+
+        tja_content, course_stats = generate_tja(
+            metadata=metadata,
+            analysis=analysis,
+            config=config,
+        )
 
     validation_errors = validate_tja(tja_content)
     if validation_errors:

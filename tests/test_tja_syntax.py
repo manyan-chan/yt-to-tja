@@ -907,3 +907,649 @@ def test_hard_smooth_pacing_no_metronome_and_clean_same_color_triplets():
             if len(cl) == 3:
                 cols = "".join(c for _, c in cl)
                 assert cols in ("111", "222"), f"Hard bar {m_idx} used compound triplet {cols!r} instead of 111/222: {m}"
+
+
+def test_oni_cluster_exit_color_contrast_and_namco_five_note_vocab():
+    """Verify Idea 2 (Namco 5/9-note vocab) & Idea 3 (exit-color contrast next_note_color)."""
+    from yt_to_tja.generator import CLUSTER_VOCAB_ARCADE, _pick_best_cluster_motif
+
+    # Official Namco top 5-note & 9-note clusters must be present
+    for pat in ("11111", "11221", "11112", "22221", "22111", "12221"):
+        assert pat in CLUSTER_VOCAB_ARCADE[5]
+    assert 9 in CLUSTER_VOCAB_ARCADE and len(CLUSTER_VOCAB_ARCADE[9]) >= 4
+
+    # Exit-color contrast: when next_note_color == '1' (Don) and preceding is '1' (Don),
+    # a slightly Don-leading cluster should end on '2' (Ka) -> '112' so '112 -> 1' contrasts cleanly!
+    pat_exit_d = _pick_best_cluster_motif(
+        [-0.15, -0.15, 0.15],
+        CLUSTER_VOCAB_ARCADE[3],
+        prefer_compound=True,
+        prev_cluster_pat=None,
+        prev_note_color="2",
+        prefer_same_color_triplets=False,
+        next_note_color="1",
+    )
+    assert pat_exit_d == "112", f"Expected exit-contrast '112' before Don '1', got {pat_exit_d!r}"
+
+    pat_exit_k = _pick_best_cluster_motif(
+        [0.15, 0.15, -0.15],
+        CLUSTER_VOCAB_ARCADE[3],
+        prefer_compound=True,
+        prev_cluster_pat=None,
+        prev_note_color="1",
+        prefer_same_color_triplets=False,
+        next_note_color="2",
+    )
+    assert pat_exit_k == "221", f"Expected exit-contrast '221' before Ka '2', got {pat_exit_k!r}"
+
+
+def test_asymmetric_beat_position_anchoring_beat1_don_beat4_ka():
+    """Verify Idea 4: Beat 1 anchors strongly Don and Beat 4 is stronger Ka than Beat 2 on neutral audio."""
+    from yt_to_tja.generator import _spectral_ka_score
+
+    def _neutral_step(step_idx: int) -> GridStepFeature:
+        return GridStepFeature(
+            measure_index=0,
+            step_index=step_idx,
+            time_sec=step_idx * 0.1,
+            onset_strength=5.0,
+            is_onset_peak=True,
+            rms=0.6,
+            spectral_centroid=1500.0,
+            spectral_bandwidth=1500.0,
+            high_low_ratio=0.5,
+        )
+
+    s_b1 = _spectral_ka_score(_neutral_step(0), 1500.0, 1500.0, 0.5, use_groove_anchor=True)
+    s_b2 = _spectral_ka_score(_neutral_step(4), 1500.0, 1500.0, 0.5, use_groove_anchor=True)
+    s_b3 = _spectral_ka_score(_neutral_step(8), 1500.0, 1500.0, 0.5, use_groove_anchor=True)
+    s_b4 = _spectral_ka_score(_neutral_step(12), 1500.0, 1500.0, 0.5, use_groove_anchor=True)
+
+    assert s_b1 < s_b3 < 0.0, f"Expected Beat 1 < Beat 3 < 0 (Don), got B1={s_b1:.3f}, B3={s_b3:.3f}"
+    assert s_b4 > s_b2 > 0.0, f"Expected Beat 4 > Beat 2 > 0 (Ka), got B4={s_b4:.3f}, B2={s_b2:.3f}"
+
+
+def test_big_notes_offbeat_8th_three_note_runs_and_strict_clearance():
+    """Verify Idea 5: syncopated 8th off-beat Big Notes, 3-note BBB- climax runs, and >=0.5b post-Big clearance."""
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+
+    analysis = _make_synthetic_analysis(num_measures=24, bpm=154.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(8, 15)]
+    for m in range(24):
+        analysis.measure_energies[m] = 0.88 if 7 <= m <= 15 else 0.55
+
+    # Bar 7 (pre-Go-Go): clean 3-quarter BBB- climax phrase (beats 0, 4, 8; empty beat 12)
+    # Bar 9 (inside Go-Go, cleanly separated from m7 & m11 climaxes): loud isolated syncopated 8th off-beat on step 6!
+    for s in analysis.steps:
+        if s.measure_index == 7:
+            if s.step_index in (0, 4, 8):
+                s.is_onset_peak = True
+                s.onset_strength = 9.5
+                s.rms = 0.92
+            else:
+                s.is_onset_peak = False
+                s.onset_strength = 0.0
+                s.rms = 0.08
+        elif s.measure_index == 9:
+            if s.step_index in (0, 6, 12):
+                s.is_onset_peak = True
+                s.onset_strength = 12.0 if s.step_index == 6 else 3.2
+                s.rms = 0.96 if s.step_index == 6 else 0.45
+            else:
+                s.is_onset_peak = False
+                s.onset_strength = 0.0
+                s.rms = 0.10
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Big Note Grammar Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Easy", "Normal", "Hard", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    report = evaluate_tja_namco_quality(tja_text)
+    for cname, cm in report.courses.items():
+        assert cm.big_post_clearance_ok_rate >= 0.99, (
+            f"{cname} violated post-Big clearance: {cm.big_post_clearance_ok_rate:.1%}"
+        )
+
+    oni_block = tja_text.split("COURSE:Oni", 1)[1]
+    oni_ms = [ln.strip()[:-1] for ln in oni_block.splitlines() if ln.strip().endswith(",")]
+    # Bar 7 should contain a same-color 3-note Big run (333 or 444)
+    b7_bigs = [c for c in oni_ms[7] if c in ("3", "4")]
+    assert len(b7_bigs) == 3 and len(set(b7_bigs)) == 1, f"Expected same-color 3-note Big run on m7, got {oni_ms[7]}"
+    # Bar 9 step 6 should allow a syncopated 8th off-beat Big Note!
+    assert oni_ms[9][6] in ("3", "4"), f"Expected syncopated 8th off-beat Big Note at m9[6], got {oni_ms[9]}"
+
+
+def test_cross_bar_roll_clearance_kusudama_and_lower_course_extra_rolls():
+    """Verify Idea 6: cross-bar post-roll clearance >=1.0b on Easy/Normal, Kusudama ('9'...'8'), and extra lower rolls."""
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+    from yt_to_tja.visualizer import render_tja_visual_preview
+
+    analysis = _make_synthetic_analysis(num_measures=40, bpm=165.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(8, 15), (24, 31)]
+    for m in range(40):
+        analysis.measure_energies[m] = 0.90 if (8 <= m <= 15 or 24 <= m <= 31) else 0.65
+    # Add sustained riser before Go-Go 1 (m7) & Go-Go 2 (m23) + dense non-Go-Go instrumental fills (m18, m20)
+    for s in analysis.steps:
+        if s.measure_index in (7, 23) and 4 <= s.step_index <= 13:
+            s.rms = 0.88
+            s.is_onset_peak = s.step_index == 4
+            s.onset_strength = 4.5 if s.step_index == 4 else 0.3
+        elif s.measure_index in (18, 20):
+            s.rms = 0.82
+            s.is_onset_peak = True
+            s.onset_strength = 7.2 if s.step_index % 2 == 0 else 5.8
+
+    tja_text, stats = generate_tja(
+        SongMetadata(title="Roll & Kusudama Test", artist="Tester"),
+        analysis,
+        ChartConfig(
+            difficulties=["Easy", "Normal", "Hard", "Oni"],
+            drumroll_sensitivity=0.65,
+            enable_kusudama=True,
+        ),
+    )
+    assert validate_tja(tja_text) == []
+
+    # Easy & Normal must have strictly >=1.0 beat post-roll clearance across measure boundaries
+    report = evaluate_tja_namco_quality(tja_text)
+    assert report.courses["Easy"].roll_post_clearance_1b_rate >= 0.95
+    assert report.courses["Normal"].roll_post_clearance_1b_rate >= 0.95
+
+    # Easy must have >= Oni's roll/balloon count (extra yellow fills on lower courses) AND a Kusudama '9'
+    easy_block = tja_text.split("COURSE:Easy", 1)[1].split("COURSE:", 1)[0]
+    easy_ms = "".join(ln.strip()[:-1] for ln in easy_block.splitlines() if ln.strip().endswith(","))
+    oni_block = tja_text.split("COURSE:Oni", 1)[1]
+    oni_ms = "".join(ln.strip()[:-1] for ln in oni_block.splitlines() if ln.strip().endswith(","))
+    assert "9" in easy_ms, "Expected Kusudama '9' on Easy when enable_kusudama=True"
+    assert "9" not in oni_ms, "Oni must never emit Kusudama '9'"
+    by_c = {st.course: st for st in stats}
+    assert by_c["Easy"].drumrolls >= by_c["Oni"].drumrolls
+
+    # Visualizer renders Kusudama cleanly
+    html = render_tja_visual_preview(tja_text, course="Easy", max_measures=40)
+    assert "<svg" in html
+
+
+def test_finale_expressive_scroll_barlineoff_edit_and_hybrid48():
+    """Verify Ideas 7 & 11: finale Big Note, subtle #SCROLL & #BARLINEOFF, COURSE:Edit, and 48-step hybrid measure."""
+    analysis = _make_synthetic_analysis(num_measures=40, bpm=160.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(8, 15), (28, 35)]
+    for m in range(40):
+        if 8 <= m <= 15 or 28 <= m <= 35:
+            analysis.measure_energies[m] = 0.92
+        elif 18 <= m <= 23:
+            # Quiet 6-bar bridge -> triggers subtle #SCROLL 0.85 -> 1.00
+            analysis.measure_energies[m] = 0.25
+        elif m == 27:
+            # Silent dramatic pause right before final Go-Go drop -> triggers #BARLINEOFF / #BARLINEON
+            analysis.measure_energies[m] = 0.05
+        else:
+            analysis.measure_energies[m] = 0.55
+
+    for s in analysis.steps:
+        if s.measure_index == 27:
+            s.rms = 0.0
+            s.onset_strength = 0.0
+            s.is_onset_peak = False
+        elif s.measure_index == 10 and s.step_index in (0, 1, 2, 4, 6):
+            # First half has straight 16th burst; second half gets strong 12th triplet -> 48-step hybrid!
+            s.is_onset_peak = True
+            s.onset_strength = 7.5
+            s.rms = 0.85
+
+    # Mark measure 10 as triplet with stronger second-half triplet onsets
+    analysis.measure_is_triplet = [m == 10 for m in range(40)]
+    analysis.triplet_steps = {
+        10: [
+            GridStepFeature(
+                measure_index=10,
+                step_index=t_i,
+                time_sec=round(0.5 + 10 * 1.5 + t_i * (1.5 / 12.0), 4),
+                onset_strength=8.0 if t_i >= 6 else 1.5,
+                is_onset_peak=(t_i >= 6),
+                rms=0.80,
+                spectral_centroid=2400.0 if t_i % 3 == 2 else 600.0,
+                spectral_bandwidth=1500.0,
+                high_low_ratio=1.2 if t_i % 3 == 2 else 0.1,
+            )
+            for t_i in range(12)
+        ]
+    }
+
+    tja_text, stats = generate_tja(
+        SongMetadata(title="Expressive & Edit Test", artist="Tester"),
+        analysis,
+        ChartConfig(
+            difficulties=["Easy", "Normal", "Hard", "Oni"],
+            include_edit_course=True,
+            enable_expressive_polish=True,
+            drumroll_sensitivity=0.0,
+        ),
+    )
+    assert validate_tja(tja_text) == []
+    assert [s.course for s in stats] == ["Easy", "Normal", "Hard", "Oni", "Edit"]
+    assert "COURSE:Edit" in tja_text
+    assert "#SCROLL 0.85" in tja_text
+    assert "#SCROLL 1.15" in tja_text
+    assert "#SCROLL 1.25" in tja_text
+    assert "#BARLINEOFF" in tja_text and "#BARLINEON" in tja_text
+
+    # Hybrid 48-step measure emitted on Oni at measure 10 (or 12-step if no odd-16th in h1)
+    oni_block = tja_text.split("COURSE:Oni", 1)[1].split("COURSE:Edit", 1)[0]
+    oni_ms = [ln.strip()[:-1] for ln in oni_block.splitlines() if ln.strip().endswith(",")]
+    assert len(oni_ms[10]) in (12, 48), f"Expected 48-step hybrid or 12-step triplet at m10, got len={len(oni_ms[10])}"
+
+    # Finale resolution: every course ends on Big Note ('3'/'4') or Roll/Balloon ('8')
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+
+    report = evaluate_tja_namco_quality(tja_text)
+    for cname, cm in report.courses.items():
+        assert cm.finale_char in ("3", "4", "8"), f"{cname} ended weakly on {cm.finale_char!r}"
+
+
+def test_shinuchi_inverse_scoring_and_oni_star_band_separation():
+    """Verify Idea 12: inverse Nijiiro SCOREINIT:normal,shinuchi & Oni ★6..★10 stream-length separation."""
+    from yt_to_tja.config import DEFAULT_DIFFICULTY_PRESETS
+    from yt_to_tja.generator import _compute_dynamic_level, _compute_shinuchi_scoring
+
+    # Shin-uchi scales inversely with note count so FC approaches ~1,000,000 across all difficulties
+    si_easy, sh_easy, _ = _compute_shinuchi_scoring(150, 10, DEFAULT_DIFFICULTY_PRESETS["Easy"])
+    si_hard, sh_hard, _ = _compute_shinuchi_scoring(420, 20, DEFAULT_DIFFICULTY_PRESETS["Hard"])
+    si_oni, sh_oni, _ = _compute_shinuchi_scoring(700, 25, DEFAULT_DIFFICULTY_PRESETS["Oni"])
+    assert sh_easy > sh_hard > sh_oni > 0
+    assert si_easy > si_hard > si_oni > 0
+    assert 850_000 <= sh_oni * 700 <= 1_100_000
+
+    # Oni ★6 -> ★10 progression driven by NPS + 16th share + max 16th-cluster length
+    oni_p = DEFAULT_DIFFICULTY_PRESETS["Oni"]
+    lv6 = _compute_dynamic_level(["1020102010002000,"] * 80, 140.0, 80 * 240.0 / 140.0, oni_p, None)
+    lv8 = _compute_dynamic_level(["1020112010202210,"] * 80, 165.0, 80 * 240.0 / 165.0, oni_p, None)
+    lv10 = _compute_dynamic_level(["1122112211221121,"] * 80, 195.0, 80 * 240.0 / 195.0, oni_p, None)
+    assert lv6 <= 7
+    assert 7 <= lv8 <= 9
+    assert lv10 == 10
+    assert lv6 < lv8 < lv10
+
+
+def test_full_song_passes_namco_quality_rubric_evaluator():
+    """End-to-end automated AI Agent Quality Rubric check on a realistic 64-measure J-Pop/Vocaloid song."""
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+
+    bpm = 160.0
+    num_measures = 64
+    subdivisions = 16
+    beat_dur = 60.0 / bpm
+    step_dur = beat_dur / 4.0
+    steps: List[GridStepFeature] = []
+    measure_energies: List[float] = []
+    gogo_ranges = [(16, 23), (44, 55)]  # Chorus 1 (8 bars) + Final Chorus (12 bars) = ~31% of song
+    gogo_set = {m for a, b in gogo_ranges for m in range(a, b + 1)}
+
+    for m in range(num_measures):
+        in_gogo = m in gogo_set
+        is_bridge = 36 <= m <= 41
+        is_pre_gogo = m in (15, 43)
+        energy = 0.90 if in_gogo else (0.30 if is_bridge else (0.72 if is_pre_gogo else 0.56))
+        measure_energies.append(energy)
+
+        for s in range(subdivisions):
+            t = 0.8 + (m * subdivisions + s) * step_dur
+            if is_pre_gogo and 4 <= s <= 12:
+                # Sustained pre-chorus riser -> balloon
+                steps.append(
+                    GridStepFeature(
+                        measure_index=m,
+                        step_index=s,
+                        time_sec=round(t, 4),
+                        onset_strength=5.0 if s == 4 else 0.3,
+                        is_onset_peak=(s == 4),
+                        rms=0.86,
+                        spectral_centroid=1600.0,
+                        spectral_bandwidth=1400.0,
+                        high_low_ratio=0.4,
+                    )
+                )
+                continue
+
+            # Rich Vocaloid-like rhythmic texture: kicks on 0/8, snares on 4/12, lively 8ths & 16th fills
+            if s == 0:
+                is_accent = (m % 4 == 0)
+                steps.append(
+                    GridStepFeature(
+                        measure_index=m, step_index=s, time_sec=round(t, 4),
+                        onset_strength=9.2 if is_accent else 6.8, is_onset_peak=True,
+                        rms=0.90 if in_gogo else 0.65, spectral_centroid=450.0,
+                        spectral_bandwidth=600.0, high_low_ratio=0.06,
+                        kick_energy=0.9, snare_energy=0.1,
+                    )
+                )
+            elif s in (4, 12):
+                is_b4 = (s == 12)
+                steps.append(
+                    GridStepFeature(
+                        measure_index=m, step_index=s, time_sec=round(t, 4),
+                        onset_strength=6.8 if in_gogo else 5.4, is_onset_peak=True,
+                        rms=0.78 if in_gogo else 0.56,
+                        spectral_centroid=4200.0 if is_b4 else 2800.0,
+                        spectral_bandwidth=2600.0,
+                        high_low_ratio=2.8 if is_b4 else 1.4,
+                        kick_energy=0.1, snare_energy=0.9 if is_b4 else 0.65,
+                    )
+                )
+            elif s == 8:
+                steps.append(
+                    GridStepFeature(
+                        measure_index=m, step_index=s, time_sec=round(t, 4),
+                        onset_strength=6.2 if in_gogo else 5.0, is_onset_peak=True,
+                        rms=0.75 if in_gogo else 0.55, spectral_centroid=550.0,
+                        spectral_bandwidth=700.0, high_low_ratio=0.09,
+                        kick_energy=0.8, snare_energy=0.15,
+                    )
+                )
+            elif s in (2, 6, 10, 14):
+                active8 = in_gogo or (not is_bridge and ((s in (2, 10)) if m % 2 == 0 else (s in (6, 14))))
+                is_hi = s in (6, 14)
+                steps.append(
+                    GridStepFeature(
+                        measure_index=m, step_index=s, time_sec=round(t, 4),
+                        onset_strength=(6.0 if in_gogo else 4.9) if active8 else 1.0,
+                        is_onset_peak=active8,
+                        rms=(0.76 if in_gogo else 0.55) if active8 else 0.25,
+                        spectral_centroid=3400.0 if is_hi else 680.0,
+                        spectral_bandwidth=2200.0 if is_hi else 800.0,
+                        high_low_ratio=1.9 if is_hi else 0.14,
+                        kick_energy=0.2 if is_hi else 0.7, snare_energy=0.75 if is_hi else 0.2,
+                    )
+                )
+            elif (in_gogo and s in (1, 5, 9, 13)) or (not is_bridge and m % 2 == 1 and s in (5, 13)):
+                is_hi = s in (5, 13)
+                steps.append(
+                    GridStepFeature(
+                        measure_index=m, step_index=s, time_sec=round(t, 4),
+                        onset_strength=5.6 if in_gogo else 4.6, is_onset_peak=True,
+                        rms=0.74 if in_gogo else 0.52,
+                        spectral_centroid=3000.0 if is_hi else 700.0,
+                        spectral_bandwidth=1900.0 if is_hi else 800.0,
+                        high_low_ratio=1.5 if is_hi else 0.16,
+                        kick_energy=0.25 if is_hi else 0.65, snare_energy=0.65 if is_hi else 0.25,
+                    )
+                )
+            else:
+                steps.append(
+                    GridStepFeature(
+                        measure_index=m, step_index=s, time_sec=round(t, 4),
+                        onset_strength=0.2, is_onset_peak=False, rms=0.12,
+                        spectral_centroid=1200.0, spectral_bandwidth=1100.0, high_low_ratio=0.25,
+                    )
+                )
+
+    # Link Chorus 1 (16..23) <-> Final Chorus (44..51) via phrase_group_ids
+    group_ids = list(range(num_measures))
+    for off in range(8):
+        group_ids[44 + off] = group_ids[16 + off]
+    for off in range(8):
+        group_ids[24 + off] = group_ids[4 + off]
+
+    analysis = AnalysisResult(
+        bpm=bpm,
+        first_beat_sec=0.8,
+        offset_sec=-0.8,
+        demo_start_sec=round(0.8 + 16 * 4.0 * beat_dur, 2),
+        duration_sec=round(0.8 + num_measures * 4.0 * beat_dur, 3),
+        sample_rate=44100,
+        num_measures=num_measures,
+        subdivisions_per_measure=subdivisions,
+        steps=steps,
+        measure_energies=measure_energies,
+        gogo_ranges=gogo_ranges,
+        phrase_group_ids=group_ids,
+        median_centroid=1500.0,
+        median_bandwidth=1400.0,
+    )
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Synthetic Vocaloid Anthem", artist="Namco Rubric Suite"),
+        analysis,
+        ChartConfig(
+            difficulties=["Easy", "Normal", "Hard", "Oni"],
+            chart_style="Arcade Fun",
+            enable_gogo_time=True,
+            enable_expressive_polish=True,
+            drumroll_sensitivity=0.6,
+        ),
+    )
+
+    report = evaluate_tja_namco_quality(tja_text)
+    failed = [f"{c.name} ({c.value} vs {c.target})" for c in report.checks if not c.passed]
+    assert report.score >= 88.0, (
+        f"Namco Quality Rubric score too low: {report.score:.1f}/100. Failed: {failed}\n{report.summary_markdown()}"
+    )
+    # Critical hard invariants must ALWAYS pass
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["Strict TJA Syntax"].passed
+    assert by_name["Inverse Shin-uchi SCOREINIT"].passed
+    assert by_name["Cross-Course Go-Go Alignment"].passed
+    if "Hard Single-Color 16th Discipline" in by_name:
+        assert by_name["Hard Single-Color 16th Discipline"].passed
+    for cname in ("Easy", "Normal", "Hard", "Oni"):
+        assert by_name[f"{cname} Finale Resolution (3/4/8)"].passed
+        if f"{cname} Big-Note Post-Clearance (>=0.5b)" in by_name:
+            assert by_name[f"{cname} Big-Note Post-Clearance (>=0.5b)"].passed
+        if f"{cname} Anti-Ping-Pong Cap (D-K-D-K)" in by_name:
+            assert by_name[f"{cname} Anti-Ping-Pong Cap (D-K-D-K)"].passed
+        if f"{cname} Big-Note Budget Cap" in by_name:
+            assert by_name[f"{cname} Big-Note Budget Cap"].passed
+        if f"{cname} No Big-Notes Buried in 8th Streams" in by_name:
+            assert by_name[f"{cname} No Big-Notes Buried in 8th Streams"].passed
+
+
+def test_hard_and_oni_break_long_don_ka_ping_pong_and_avoid_mid_stream_big_notes():
+    """Even under alternating kick/snare audio, Hard & Oni must break D-K-D-K chains and avoid mid-8th-stream Big Notes."""
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+
+    analysis = _make_synthetic_analysis(num_measures=24, bpm=154.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(8, 15)]
+    # Aggressively alternate kick (Don) / snare (Ka) on every single 8th note with loud snares on offbeats!
+    for s in analysis.steps:
+        if s.step_index % 2 == 0:
+            is_ka = (s.step_index // 2) % 2 == 1
+            s.is_onset_peak = True
+            s.onset_strength = 9.0 if (is_ka and s.step_index in (2, 10)) else 6.5
+            s.rms = 0.85
+            s.kick_energy = 0.05 if is_ka else 0.92
+            s.snare_energy = 0.92 if is_ka else 0.05
+            s.spectral_centroid = 4200.0 if is_ka else 450.0
+            s.high_low_ratio = 2.8 if is_ka else 0.06
+        else:
+            s.is_onset_peak = False
+            s.onset_strength = 0.2
+            s.rms = 0.25
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Anti Ping-Pong & Clean Big Note Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Hard", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    report = evaluate_tja_namco_quality(tja_text)
+    for cname in ("Hard", "Oni"):
+        cm = report.courses[cname]
+        assert cm.max_alt_chain <= 8, f"{cname} produced a {cm.max_alt_chain}-note D-K-D-K ping-pong chain"
+        assert cm.big_in_running_8ths_ratio <= 0.20, (
+            f"{cname} buried {cm.big_in_running_8ths_ratio:.1%} of Big Notes inside running 8th streams"
+        )
+        assert cm.big_note_ratio <= (0.11 if cname == "Hard" else 0.085), (
+            f"{cname} exceeded Big-Note density cap: {cm.big_note_ratio:.1%}"
+        )
+
+
+def test_bpm_activity_scaling_and_high_bpm_easy_balloon_ceiling():
+    """Verify BPM-aware density scaling (128 BPM > 185 BPM) and Easy balloon HPS <= 6.5 even at 201 BPM."""
+    from yt_to_tja.config import DEFAULT_DIFFICULTY_PRESETS
+    from yt_to_tja.generator import _compute_balloon_hits, _compute_tempo_activity_mult
+
+    slow = _make_synthetic_analysis(num_measures=24, bpm=128.0, first_beat_sec=0.5)
+    fast = _make_synthetic_analysis(num_measures=24, bpm=185.0, first_beat_sec=0.5)
+    m_slow = _compute_tempo_activity_mult(slow, slow.steps)
+    m_fast = _compute_tempo_activity_mult(fast, fast.steps)
+    assert m_slow > m_fast, f"Expected 128 BPM multiplier ({m_slow:.3f}) > 185 BPM ({m_fast:.3f})"
+
+    # High-BPM short Easy balloon (0.40s at 201 BPM) must stay strictly <= 6.5 hps!
+    easy_p = DEFAULT_DIFFICULTY_PRESETS["Easy"]
+    hits_short = _compute_balloon_hits(0.40, easy_p)
+    assert hits_short / 0.40 <= 6.5, f"Short 0.40s Easy balloon exceeded 6.5 hps: {hits_short} hits ({hits_short/0.40:.1f} hps)"
+    assert hits_short >= 2
+
+
+def test_chorus_rhythmic_hook_locking_across_chord_changes():
+    """Verify Go-Go bars with identical rhythm lock onto a shared chorus hook even without phrase_group_ids."""
+    analysis = _make_synthetic_analysis(num_measures=24, bpm=154.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(8, 15)]
+    # Distinct phrase_group_ids (simulating chord progression changes), identical rhythmic onset pattern on bars 8, 10, 12!
+    analysis.phrase_group_ids = list(range(24))
+    for s in analysis.steps:
+        if s.measure_index in (8, 10, 12):
+            active = s.step_index in (0, 2, 4, 6, 7, 8, 10, 12)
+            s.is_onset_peak = active
+            s.onset_strength = 8.0 if active else 0.1
+            s.rms = 0.85 if active else 0.15
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Chorus Hook Locking Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    oni_ms = [ln.strip()[:-1] for ln in tja_text.splitlines() if ln.strip().endswith(",")]
+    r8 = [c in "1234" for c in oni_ms[8]]
+    r10 = [c in "1234" for c in oni_ms[10]]
+    r12 = [c in "1234" for c in oni_ms[12]]
+    assert r8 == r10 == r12, f"Expected lag-2 chorus hook lock across m8/m10/m12: {oni_ms[8]} vs {oni_ms[10]} vs {oni_ms[12]}"
+
+
+def test_per_beat_48_step_poly_subdivision_hybrid_bars():
+    """Verify per-beat 48-step poly-subdivision emits valid 48-char bars on Hard/Oni/Edit and stays 16-step on Easy."""
+    analysis = _make_synthetic_analysis(num_measures=16, bpm=180.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(4, 11)]
+    analysis.measure_is_triplet = [m == 6 for m in range(16)]
+    # Only Beat 3 (index 2) is a triplet beat; Beats 1, 2, 4 stay straight 16th!
+    analysis.measure_beat_triplets = [(False, False, True, False) if m == 6 else (False, False, False, False) for m in range(16)]
+    analysis.triplet_steps = {
+        6: [
+            GridStepFeature(
+                measure_index=6,
+                step_index=t_i,
+                time_sec=round(0.5 + 6 * (240.0 / 180.0) + t_i * (240.0 / 180.0 / 12.0), 4),
+                onset_strength=8.5 if 6 <= t_i <= 8 else 1.5,
+                is_onset_peak=(6 <= t_i <= 8),
+                rms=0.85,
+                spectral_centroid=2600.0 if t_i == 8 else 550.0,
+                spectral_bandwidth=1500.0,
+                high_low_ratio=1.4 if t_i == 8 else 0.1,
+            )
+            for t_i in range(12)
+        ]
+    }
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Per-Beat 48-Step Hybrid Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Easy", "Hard", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    easy_ms = [ln.strip()[:-1] for ln in tja_text.split("COURSE:Easy", 1)[1].split("COURSE:", 1)[0].splitlines() if ln.strip().endswith(",")]
+    hard_ms = [ln.strip()[:-1] for ln in tja_text.split("COURSE:Hard", 1)[1].split("COURSE:", 1)[0].splitlines() if ln.strip().endswith(",")]
+    oni_ms = [ln.strip()[:-1] for ln in tja_text.split("COURSE:Oni", 1)[1].splitlines() if ln.strip().endswith(",")]
+    assert len(easy_ms[6]) == 16, f"Easy should stay 16-step on mixed beat bar, got {len(easy_ms[6])}"
+    assert len(hard_ms[6]) == 48, f"Hard should emit 48-step hybrid bar at m6, got {len(hard_ms[6])}"
+    assert len(oni_ms[6]) == 48, f"Oni should emit 48-step hybrid bar at m6, got {len(oni_ms[6])}"
+    # Beat 3 (chars 24..35) must contain triplet notes on stride 4 (24, 28, 32)
+    assert any(oni_ms[6][pos] in "1234" for pos in (28, 32)), f"Expected triplet notes in Beat 3 of {oni_ms[6]}"
+
+
+def test_slow_intro_bpmchange_triggers_only_on_non_harmonic_tempo_shift():
+    """Verify _detect_slow_intro_bpm_change catches an 80->128 BPM intro drop and NEVER false-triggers at constant 154 BPM."""
+    import numpy as np
+    from yt_to_tja.analyzer import _detect_slow_intro_bpm_change
+
+    sr = 22050
+    hop = 256
+    frame_dur = hop / float(sr)
+    dur = 60.0
+    n_f = int(round(dur / frame_dur))
+    times = np.arange(n_f, dtype=np.float64) * frame_dur
+
+    def _pulse_env(beat_times: np.ndarray, amp_arr: np.ndarray) -> np.ndarray:
+        env = np.zeros(n_f, dtype=np.float64)
+        for bt, a in zip(beat_times, amp_arr):
+            idx = int(round(bt / frame_dur))
+            if 0 <= idx < n_f:
+                env[idx] = max(env[idx], a)
+        return env
+
+    # Case 1: Genuine 80 BPM ballad intro [0..15s] -> 128 BPM main [15..60s]
+    intro_bt = np.arange(0.75, 15.0, 60.0 / 80.0)
+    main_bt = np.arange(15.0, 59.5, 60.0 / 128.0)
+    env_shift = _pulse_env(np.concatenate([intro_bt, main_bt]), np.concatenate([np.full(len(intro_bt), 0.45), np.full(len(main_bt), 1.0)]))
+    perc_shift = np.where(times < 15.0, 0.12, 0.85)
+    rms_shift = np.where(times < 15.0, 0.35, 0.85)
+
+    res_shift = _detect_slow_intro_bpm_change(env_shift, perc_shift, rms_shift, sr, hop, 128.0, 0.0, dur)
+    assert res_shift is not None, "Expected slow-intro #BPMCHANGE detection on 80 -> 128 BPM track"
+    ibpm, _, bpm_changes, _, _ = res_shift
+    assert 76.0 <= ibpm <= 84.0, f"Expected intro BPM ~80, got {ibpm}"
+    assert len(bpm_changes) == 1
+    main_detected = next(iter(bpm_changes.values()))
+    assert 125.0 <= main_detected <= 131.0, f"Expected main BPM ~128, got {main_detected}"
+
+    # Case 2: Constant 154 BPM track with quiet intro -> MUST NOT trigger #BPMCHANGE!
+    const_bt = np.arange(0.5, 59.5, 60.0 / 154.0)
+    env_const = _pulse_env(const_bt, np.where(const_bt < 12.0, 0.5, 1.0))
+    perc_const = np.where(times < 12.0, 0.15, 0.85)
+    rms_const = np.where(times < 12.0, 0.35, 0.85)
+    res_const = _detect_slow_intro_bpm_change(env_const, perc_const, rms_const, sr, hop, 154.0, 0.5 % (60.0 / 154.0), dur)
+    assert res_const is None, f"Constant 154 BPM track falsely triggered slow-intro #BPMCHANGE: {res_const}"
+
+
+def test_iconic_gogo_hook_color_lock_and_lift_self_balancing():
+    """Verify Go-Go lag-2 color+rhythm hook lock & Oni Go-Go Lift self-balancing <= 1.50x."""
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+
+    analysis = _make_synthetic_analysis(num_measures=32, bpm=180.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(12, 23)]
+    analysis.phrase_group_ids = list(range(32))
+    for m in range(32):
+        analysis.measure_energies[m] = 0.92 if 12 <= m <= 23 else 0.22
+    for s in analysis.steps:
+        if 12 <= s.measure_index <= 23:
+            active = s.step_index in (0, 2, 4, 5, 6, 8, 10, 12, 13, 14)
+            s.is_onset_peak = active
+            s.onset_strength = 8.5 if active else 0.1
+            s.rms = 0.88 if active else 0.20
+            s.kick_energy = 0.85 if s.step_index in (0, 8) else 0.2
+            s.snare_energy = 0.85 if s.step_index in (4, 12) else 0.2
+        else:
+            active = s.step_index in (0, 2, 4, 8, 10, 12)
+            s.is_onset_peak = active
+            s.onset_strength = 4.2 if s.step_index in (0, 4, 8, 12) else (3.0 if active else 0.2)
+            s.rms = 0.40 if active else 0.20
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Iconic Hook & Lift Test", artist="Tester"),
+        analysis,
+        ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    rep = evaluate_tja_namco_quality(tja_text)
+    assert rep.courses["Oni"].gogo_nps_lift <= 1.50, (
+        f"Oni Go-Go lift exceeded 1.50x despite self-balancing guard: {rep.courses['Oni'].gogo_nps_lift:.2f}x"
+    )
+    oni_ms = [ln.strip()[:-1] for ln in tja_text.splitlines() if ln.strip().endswith(",")]
+    # Bars 12 and 14 (lag-2 inside Go-Go) should share exact or cleanly color-inverted hook!
+    inv12 = oni_ms[12].translate(str.maketrans("1234", "2143"))
+    assert oni_ms[14] in (oni_ms[12], inv12) or [c in "1234" for c in oni_ms[14]] == [c in "1234" for c in oni_ms[12]]
+
+
+
+

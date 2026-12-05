@@ -282,7 +282,7 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                         choices=list(CHART_STYLES),
                         value="Arcade Fun",
                         label="Charting Style (Fun Factor)",
-                        info="Arcade Fun crafts readable DDK/KKD/DDKK clusters, chorus Go-Go Time & breathing rests.",
+                        info="Arcade Fun uses procedural Namco motifs; ML Transformer uses the neural model trained on ~3,000 official songs.",
                     )
                     stem_mode_radio = gr.Radio(
                         choices=["High Quality (Demucs)", "Fast (HPSS CPU-only)"],
