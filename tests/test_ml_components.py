@@ -645,9 +645,9 @@ def test_polish_and_evaluator_local_big_note_cap_intro_blips_and_finale_clearanc
         base = m * 48
         for off in (0, 6, 12, 18, 24, 30, 36, 42):
             oni_raw[base + off] = TOK_DON if (off % 12 == 0) else TOK_KA
-    # Cramped 12222 finale landing on Beat 2 (ticks 0, 3, 6, 9, 12)
+    # Cramped 12222 finale landing on strong Beat 3 (ticks 12, 15, 18, 21, 24)
     fin_base = (nm - 1) * 48
-    for off, tk in ((0, TOK_DON), (3, TOK_KA), (6, TOK_KA), (9, TOK_KA), (12, TOK_KA)):
+    for off, tk in ((12, TOK_DON), (15, TOK_KA), (18, TOK_KA), (21, TOK_KA), (24, TOK_KA)):
         oni_raw[fin_base + off] = tk
 
     def _wrap_tja(hard_arr: np.ndarray, oni_arr: np.ndarray) -> str:
@@ -699,8 +699,8 @@ def test_polish_and_evaluator_local_big_note_cap_intro_blips_and_finale_clearanc
     assert pol_rep.courses["Oni"].finale_big_pre_clearance_ok
     assert pol_by_name["Oni Clean Intro Entry (No Isolated Blip)"].passed
     assert pol_by_name["Oni Finale Big-Note Pre-Clearance (>=0.5b)"].passed
-    # Specifically verify Oni finale 12222 -> 12204 (ticks 0, 3, 6, 12; tick 9 cleared)
-    assert compress_measure_tokens(oni_pol[fin_base : fin_base + 48]) == "1220400000000000"
+    # Specifically verify Oni finale 12222 on Beat 3 -> 0000122040000000 (ticks 12, 15, 18, 24; tick 21 cleared)
+    assert compress_measure_tokens(oni_pol[fin_base : fin_base + 48]) == "0000122040000000"
 
 
 def test_polish_oni_even_16ths_same_color_chunking_8th_groove_and_beat4_bias():
@@ -997,6 +997,261 @@ def test_audio_phrase_symmetry_breath_protection_and_groove_grouping():
         else:
             cur_alt = 1
     assert max_alt <= 3, f"Expected grouped 2-note pairs (max_alt<=3), got cols={cols}"
+
+
+def test_musical_finale_strong_beat_landing_and_closing_cadence():
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+
+    nm = 32
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, 144:192] = 0.6
+    feats[:, -4] = 0.85
+    # Realistic audio decay: bar 28 strong through beat 1..3, bar 29 Beat 1 strong landing, bars 30-31 fadeout
+    feats[29 * 48 : 29 * 48 + 12, -4] = 0.82
+    feats[29 * 48 + 12 : 30 * 48, -4] = 0.35
+    feats[30 * 48 :, -4] = 0.08
+    feats[29 * 48 : 29 * 48 + 12, 144:192] = 0.90
+    feats[29 * 48 + 12 :, 144:192] = 0.15
+    cfg = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.0)
+
+    # Hard raw chart with abrupt Beat-2 finale on bar 29 (`2400,` -> `0, 0,`)
+    hard_raw = np.zeros(T, dtype=np.int64)
+    for m in range(29):
+        b = m * 48
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            hard_raw[b + off] = TOK_DON if (off % 24 < 12) else TOK_KA
+    hard_raw[29 * 48 + 0] = TOK_KA
+    hard_raw[29 * 48 + 12] = TOK_BIG_KA  # Weak Beat-2 finale!
+
+    def _to_tja(arr: np.ndarray) -> str:
+        lines = [
+            "TITLE:Finale Check",
+            "SUBTITLE:--Test",
+            "BPM:200.00",
+            "WAVE:audio.ogg",
+            "OFFSET:0.000",
+            "DEMOSTART:0.00",
+            "GENRE:Game Music",
+            "SCOREMODE:2",
+            "",
+            "COURSE:Hard",
+            "LEVEL:7",
+            "BALLOON:",
+            "SCOREINIT:500,1500",
+            "SCOREDIFF:100",
+            "",
+            "#START",
+        ]
+        for m in range(nm):
+            lines.append(compress_measure_tokens(arr[m * 48 : (m + 1) * 48]) + ",")
+        lines.append("#END")
+        return "\n".join(lines) + "\n"
+
+    # Raw Beat-2 finale MUST be flagged by evaluator!
+    raw_rep = evaluate_tja_namco_quality(_to_tja(hard_raw))
+    raw_chk = {c.name: c for c in raw_rep.checks}
+    assert not raw_chk["Hard Finale Strong-Beat Landing (Beat 1/3)"].passed
+    assert not raw_rep.courses["Hard"].finale_strong_beat_ok
+
+    # Polished chart anchors finale on Beat 1/3, prunes weak tail, shapes 3-note closing pickup, and passes!
+    hard_pol = _polish_ml_course_tokens(hard_raw, "Hard", nm, feats, [(16, 25)], cfg)
+    pol_tja = _to_tja(hard_pol)
+    assert validate_tja(pol_tja) == []
+    pol_rep = evaluate_tja_namco_quality(pol_tja)
+    pol_chk = {c.name: c for c in pol_rep.checks}
+    assert pol_rep.courses["Hard"].finale_char in ("3", "4")
+    assert pol_rep.courses["Hard"].finale_strong_beat_ok
+    assert pol_chk["Hard Finale Strong-Beat Landing (Beat 1/3)"].passed
+    assert pol_chk["Hard Finale Big-Note Pre-Clearance (>=0.5b)"].passed
+
+    # Verify crisp 3-note closing 16th pickup leads into the strong-beat finale
+    nz = np.where((hard_pol != TOK_EMPTY) & (hard_pol != TOK_ROLL_CONT))[0]
+    fin_t = int(nz[-1])
+    assert (fin_t % 48) in (0, 24)
+    pickup_ticks = [k for k in range(fin_t - 12, fin_t) if TOK_DON <= int(hard_pol[k]) <= TOK_BIG_KA]
+    assert pickup_ticks == [fin_t - 12, fin_t - 9, fin_t - 6]
+
+
+def test_hard_16th_combo_density_scales_with_length_and_flagged_by_evaluator():
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+    from yt_to_tja.ml.polish import _find_16th_clusters
+
+    nm = 160
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, 144:192] = 0.85  # High-energy 200 BPM boss track flux
+    feats[:, -4] = 0.85
+    feats[:, -3] = 0.55
+    feats[:, -1] = 0.45
+    gogo = [(32, 47), (96, 119), (136, 151)]
+    cfg = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.0)
+
+    # Flat 8th-note Hard chart with only 6 clusters across 158 active bars (~3.8%!)
+    hard_raw = np.zeros(T, dtype=np.int64)
+    for m in range(nm - 2):
+        b = m * 48
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            hard_raw[b + off] = TOK_DON if (off % 24 < 12) else TOK_KA
+    for m in (15, 35, 55, 75, 105, 135):
+        b = m * 48
+        hard_raw[b + 24] = TOK_DON
+        hard_raw[b + 27] = TOK_DON
+        hard_raw[b + 30] = TOK_DON
+        hard_raw[b + 33] = TOK_EMPTY
+    hard_raw[(nm - 2) * 48] = TOK_BIG_DON
+
+    def _to_tja(arr: np.ndarray) -> str:
+        lines = [
+            "TITLE:Boss Hard Scaling",
+            "SUBTITLE:--Test",
+            "BPM:200.00",
+            "WAVE:audio.ogg",
+            "OFFSET:0.000",
+            "DEMOSTART:0.00",
+            "GENRE:Game Music",
+            "SCOREMODE:2",
+            "",
+            "COURSE:Hard",
+            "LEVEL:7",
+            "BALLOON:",
+            "SCOREINIT:500,1500",
+            "SCOREDIFF:100",
+            "",
+            "#START",
+        ]
+        for m in range(nm):
+            lines.append(compress_measure_tokens(arr[m * 48 : (m + 1) * 48]) + ",")
+        lines.append("#END")
+        return "\n".join(lines) + "\n"
+
+    # Raw flat chart must FAIL evaluator's Hard 16th-Combo Density check
+    raw_rep = evaluate_tja_namco_quality(_to_tja(hard_raw))
+    raw_chk = {c.name: c for c in raw_rep.checks}
+    assert not raw_chk["Hard 16th-Combo Density"].passed
+
+    # Polished Hard scales 16th combos proportionally (~25%+ of active bars), stays 100% single-color & len<=3
+    hard_pol = _polish_ml_course_tokens(hard_raw, "Hard", nm, feats, gogo, cfg)
+    pol_tja = _to_tja(hard_pol)
+    assert validate_tja(pol_tja) == []
+    cls = _find_16th_clusters(hard_pol)
+    assert len(cls) >= 32, f"Expected >=32 scaled Hard 16th combos on 158 active bars, got {len(cls)}"
+    for cl in cls:
+        assert len(cl) <= 3
+        cols = {0 if hard_pol[t] in (TOK_DON, TOK_BIG_DON) else 1 for t in cl}
+        assert len(cols) == 1
+    pol_rep = evaluate_tja_namco_quality(pol_tja)
+    pol_chk = {c.name: c for c in pol_rep.checks}
+    assert pol_chk["Hard 16th-Combo Density"].passed
+    assert pol_chk["Hard Single-Color 16th Discipline"].passed
+    assert pol_chk["Hard Max 16th Cluster Cap (len>=5)"].passed
+
+
+def test_length_scaled_specials_gogo_spans_and_hard_breathing_check():
+    from yt_to_tja.analyzer import _detect_measure_energies_and_gogo
+    from yt_to_tja.config import GridStepFeature
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+
+    # 1. ML Pass 1 specials scale proportionally on a 200-bar 200 BPM song + use wider 2-beat spans
+    nm = 200
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, 144:192] = 0.7
+    feats[:, -4] = 0.8
+    cfg = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.5)
+    gogo = [(24, 39), (88, 103), (152, 167)]
+
+    raw_200 = np.zeros(T, dtype=np.int64)
+    for m in range(nm - 2):
+        b = m * 48
+        raw_200[b + 0] = TOK_DON
+        raw_200[b + 24] = TOK_KA
+    pol_200 = _polish_ml_course_tokens(raw_200, "Hard", nm, feats, gogo, cfg, bpm=200.0)
+    rolls = int(np.sum((pol_200 == TOK_ROLL_START) | (pol_200 == 6)))
+    bals = int(np.sum(pol_200 == TOK_BALLOON_START))
+    assert (rolls + bals) >= 4, f"Expected >=4 scaled specials on 200-bar song, got {rolls + bals}"
+    assert bals >= 2, f"Expected >=2 scaled balloons on 200-bar song, got {bals}"
+    # Verify high-BPM (200 BPM) balloon got 2-beat (24-tick) span instead of cramped 1-beat (12-tick)
+    b_start = int(np.where(pol_200 == TOK_BALLOON_START)[0][0])
+    b_end = b_start + 1
+    while b_end < T and pol_200[b_end] != TOK_ROLL_END:
+        b_end += 1
+    assert (b_end - b_start) == 24
+
+    # 2. ML _gogo_probs_to_ranges suppresses tiny 4-bar flickers at 200 BPM / 200 bars while keeping >=6-bar choruses
+    probs = np.zeros(nm * 48, dtype=np.float32)
+    probs[20 * 48 : 24 * 48] = 0.95   # Tiny 4-bar flicker -> dropped at 200 BPM
+    probs[60 * 48 : 72 * 48] = 0.95   # Real 12-bar chorus -> kept
+    probs[140 * 48 : 152 * 48] = 0.95 # Real 12-bar chorus -> kept
+    ranges = _gogo_probs_to_ranges(probs, nm, bpm=200.0)
+    assert ranges == [(60, 71), (140, 151)]
+
+    # 3. Procedural Go-Go multi-chorus scaling expands a single 12-bar peak on a 180-bar song into >=2 distinct choruses
+    nm_p = 180
+    steps_p = []
+    for m in range(nm_p):
+        # One 12-bar loud peak (40..51) + two moderate 16-bar choruses (96..111, 144..159) + quieter verses (0.35)
+        if 40 <= m <= 51:
+            bar_r, ons = 1.0, 0.9
+        elif (96 <= m <= 111) or (144 <= m <= 159):
+            bar_r, ons = 0.62, 0.65
+        else:
+            bar_r, ons = 0.35, 0.35
+        for s in range(16):
+            steps_p.append(
+                GridStepFeature(
+                    measure_index=m,
+                    step_index=s,
+                    time_sec=(m * 16 + s) * 0.075,
+                    onset_strength=ons,
+                    is_onset_peak=(s % 4 == 0),
+                    rms=bar_r,
+                    spectral_centroid=1500.0,
+                    spectral_bandwidth=1200.0,
+                    high_low_ratio=0.5,
+                )
+            )
+    _, gogo_p = _detect_measure_energies_and_gogo(steps_p, nm_p, 16)
+    assert len(gogo_p) >= 2, f"Expected multi-chorus Go-Go split on 180-bar song, got {gogo_p}"
+    assert max(e - s + 1 for s, e in gogo_p) <= 24
+
+    # 4. Evaluator Hard Phrase Breathing Room catches 200-note no-rest marathon and passes breathable chart
+    def _hard_tja(bar_lines):
+        return "\n".join([
+            "TITLE:Breath Test",
+            "SUBTITLE:--Test",
+            "BPM:200.00",
+            "WAVE:audio.ogg",
+            "OFFSET:0.000",
+            "DEMOSTART:0.00",
+            "GENRE:Game Music",
+            "SCOREMODE:2",
+            "",
+            "COURSE:Hard",
+            "LEVEL:7",
+            "BALLOON:",
+            "SCOREINIT:500,1500",
+            "SCOREDIFF:100",
+            "",
+            "#START",
+            *bar_lines,
+            "#END",
+            "",
+        ])
+
+    marathon_bars = ["11221122,"] * 30 + ["3,"]  # 240 notes with 0 rests >= 1.5 beats!
+    rep_bad = evaluate_tja_namco_quality(_hard_tja(marathon_bars))
+    chk_bad = {c.name: c for c in rep_bad.checks}
+    assert not chk_bad["Hard Phrase Breathing Room (Max <1.5b Streak)"].passed
+    assert rep_bad.courses["Hard"].max_no_breath_streak >= 200
+
+    breath_bars = (["11221122,", "11221122,", "11221122,", "11221000,"] * 7) + ["3,"]
+    rep_ok = evaluate_tja_namco_quality(_hard_tja(breath_bars))
+    chk_ok = {c.name: c for c in rep_ok.checks}
+    assert chk_ok["Hard Phrase Breathing Room (Max <1.5b Streak)"].passed
+    assert rep_ok.courses["Hard"].max_no_breath_streak <= 32
+
+
 
 
 

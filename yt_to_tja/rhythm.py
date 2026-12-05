@@ -159,7 +159,14 @@ def _build_course_rolls_and_blocked(
         and num_measures >= 24
         and subdivisions == 16
     ):
-        extra_budget = 2 if preset.name in ("Easy", "Normal") else 1
+        extra_base = 2 if preset.name in ("Easy", "Normal") else 1
+        extra_budget = max(
+            extra_base,
+            min(
+                6 if preset.name in ("Easy", "Normal") else 4,
+                int(round(num_measures / (48.0 if preset.name in ("Easy", "Normal") else 80.0))),
+            ),
+        )
         gogo_starts = {s_m for s_m, _ in gogo_ranges}
         cands: List[Tuple[float, int]] = []
         for m in range(4, num_measures - 2):
@@ -302,7 +309,7 @@ def _find_drumrolls_and_balloons(
         return None
 
     if use_fun_sculpting and num_measures >= 16 and drumroll_sensitivity >= 0.20:
-        max_balloons = 3 if num_measures >= 64 else (2 if num_measures >= 32 else 1)
+        max_balloons = max(1, min(6, int(round(num_measures / 32.0)))) if num_measures >= 32 else 1
         balloon_count = 0
 
         for g_start in sorted(gogo_start_measures):
@@ -332,7 +339,7 @@ def _find_drumrolls_and_balloons(
             occupied_measures.add(g_end)
 
     # 2. Genuine sustained high-RMS holds with LOW transient density (never wipes active rhythmic choruses!)
-    target_rolls = max(1, min(6, int(round(num_measures / 22.0)) + 1)) if num_measures >= 20 else 1
+    target_rolls = max(1, min(14, int(round(num_measures / 22.0)) + 1)) if num_measures >= 20 else 1
     roll_count = sum(1 for _, _, ch in events if ch in ("5", "6"))
     cooldown_until = 0
 
@@ -783,6 +790,7 @@ def _build_master_oni_rhythm_masks(
         # while NEVER collapsing bars 1/2/3 inside a phrase into cookie-cutter clones!
         group_anchor: Dict[int, int] = {}
         group_clone_counts: Dict[int, int] = {}
+        max_group_clones = max(16, int(round(num_measures * 0.28)))
         for m in range(num_measures):
             if has_roll[m] or masks[m] == "0" * subdivisions:
                 continue
@@ -796,7 +804,7 @@ def _build_master_oni_rhythm_masks(
                     cand_ref = group_anchor[gid]
                     if (
                         (m - cand_ref) >= 4
-                        and group_clone_counts.get(gid, 0) < 16
+                        and group_clone_counts.get(gid, 0) < max_group_clones
                         and not has_roll[cand_ref]
                         and masks[cand_ref] != "0" * subdivisions
                         and (m in gogo_measure_set) == (cand_ref in gogo_measure_set)
@@ -1370,7 +1378,58 @@ def _reduce_oni_masks_hierarchically(
         merged = [
             gogo_map.get(m, verse_map.get(m, oni_masks[m])) for m in range(num_measures)
         ]
-        return _enforce_hard_anti_metronome(merged)
+        merged = _enforce_hard_anti_metronome(merged)
+
+        # Proportional Hard 16th-combo density floor: scale 3-note 16th triplets cleanly with song length
+        # (maintaining strictly <=1 triplet/bar, len == 3, and step 15 == '0'!)
+        if subdivisions == 16 and num_measures >= 24:
+            active_ms = [m for m in range(num_measures - 1) if merged[m] != "0" * 16]
+            n_act = len(active_ms)
+            if n_act >= 20:
+                def _bar_has_16th(msk: str) -> bool:
+                    return any(msk[s] == "1" for s in (1, 3, 5, 7, 9, 11, 13, 15))
+
+                cur_16 = sum(1 for m in active_ms if _bar_has_16th(merged[m]))
+                min_16 = max(6, int(round(0.20 * n_act)))
+                if cur_16 < min_16:
+                    cands_h16: List[Tuple[float, int, int]] = []
+                    for m in active_ms:
+                        if _bar_has_16th(merged[m]):
+                            continue
+                        in_gg = m in gogo_measure_set
+                        is_turn = (m % 4 == 3) or (m % 4 == 1)
+                        if not (in_gg or is_turn):
+                            continue
+                        m_sig = signals[m * 16 : (m + 1) * 16]
+                        om = oni_masks[m]
+                        # Prefer Beat 3 (8,9,10), Beat 1 (0,1,2), or Beat 4 (12,13,14) with strong Oni/audio support
+                        best_slot = -1
+                        best_sc = -1e9
+                        for s0 in (8, 0, 12):
+                            sc = (
+                                float(m_sig[s0] + m_sig[s0 + 1] + m_sig[s0 + 2])
+                                + (0.45 if om[s0 + 1] == "1" else 0.0)
+                                + (0.60 if in_gg else (0.30 if m % 4 == 3 else 0.0))
+                            )
+                            if sc > best_sc:
+                                best_sc = sc
+                                best_slot = s0
+                        if best_slot >= 0:
+                            cands_h16.append((best_sc, m, best_slot))
+                    cands_h16.sort(reverse=True)
+                    for _, m, s0 in cands_h16:
+                        if cur_16 >= min_16:
+                            break
+                        row = list(merged[m])
+                        if s0 > 0:
+                            row[s0 - 1] = "0"
+                        row[s0], row[s0 + 1], row[s0 + 2] = "1", "1", "1"
+                        if s0 + 3 < 16:
+                            row[s0 + 3] = "0"
+                        row[15] = "0"
+                        merged[m] = "".join(row)
+                        cur_16 += 1
+        return merged
 
     reducer = {
         "Hard": _reduce_measure_hard,

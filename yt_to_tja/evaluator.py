@@ -81,6 +81,9 @@ class CourseEvalMetrics:
     max_big_notes_per_bar: int = 0
     max_big_notes_per_4bars: int = 0
     finale_big_pre_clearance_ok: bool = True
+    finale_beat_in_meas: float = 0.0
+    finale_strong_beat_ok: bool = True
+    max_no_breath_streak: int = 0
     leading_blip_gap_bars: int = 0
 
 
@@ -378,8 +381,13 @@ def _evaluate_single_course(
     hits = [ev for ev in all_events if str(ev["ch"]) in ("1", "2", "3", "4")]
     if not hits:
         return metrics
-    if metrics.finale_char in ("3", "4") and len(hits) >= 2:
-        metrics.finale_big_pre_clearance_ok = (float(hits[-1]["t_beat"]) - float(hits[-2]["t_beat"])) >= 0.48
+    if metrics.finale_char in ("3", "4"):
+        if len(hits) >= 2:
+            metrics.finale_big_pre_clearance_ok = (float(hits[-1]["t_beat"]) - float(hits[-2]["t_beat"])) >= 0.48
+        if abs(float(all_events[-1]["meas_beats"]) - 4.0) < 0.05:
+            bm_fin = float(all_events[-1]["beat_in_meas"])
+            metrics.finale_beat_in_meas = bm_fin
+            metrics.finale_strong_beat_ok = (abs(bm_fin - 0.0) < 0.03) or (abs(bm_fin - 2.0) < 0.03)
 
     metrics.total_notes = len(hits)
     dur_play = max(float(hits[-1]["t_sec"]) - float(hits[0]["t_sec"]), 1.0)
@@ -489,6 +497,25 @@ def _evaluate_single_course(
 
     metrics.max_alt_chain = max_alt
     metrics.max_same_color_chain = max_same
+
+    # Longest consecutive hit streak without a >=1.45-beat breathing rest or drumroll/balloon break
+    max_nb = cur_nb = 0
+    last_hit_beat: Optional[float] = None
+    for ev in all_events:
+        ev_ch = str(ev["ch"])
+        if ev_ch in ("5", "6", "7", "8", "9"):
+            cur_nb = 0
+            last_hit_beat = None
+        elif ev_ch in ("1", "2", "3", "4"):
+            tb = float(ev["t_beat"])
+            if last_hit_beat is not None and (tb - last_hit_beat) < 1.45:
+                cur_nb += 1
+            else:
+                cur_nb = 1
+            if cur_nb > max_nb:
+                max_nb = cur_nb
+            last_hit_beat = tb
+    metrics.max_no_breath_streak = max_nb
     if big_checked:
         metrics.big_post_clearance_ok_rate = big_ok / float(big_checked)
         metrics.big_in_running_8ths_ratio = big_in_8th_stream / float(big_checked)
@@ -577,7 +604,7 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
         )
     )
 
-    _, courses = _parse_tja_courses(tja_content)
+    base_bpm, courses = _parse_tja_courses(tja_content)
     if not courses:
         return NamcoQualityReport(score=0.0, passed=False, checks=checks, courses=courses)
 
@@ -658,6 +685,37 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
                 passed=hard.cluster16_len5plus_ratio <= 0.05,
                 value=f"{hard.cluster16_len5plus_ratio:.1%}",
                 target="<=5%",
+            )
+        )
+    if hard and hard.active_measures >= 24 and (hard.level >= 5 or hard.total_notes >= 120):
+        c16_per_bar = hard.cluster16_total / float(max(1, hard.active_measures))
+        oni_c16_rate = (
+            (oni.cluster16_total / float(max(1, oni.active_measures)))
+            if (oni is not None and oni.active_measures > 0)
+            else 0.0
+        )
+        high_tier_hard = (
+            hard.level >= 7
+            or base_bpm >= 165.0
+            or oni_c16_rate >= 0.25
+        )
+        min_density = 0.16 if high_tier_hard else 0.10
+        checks.append(
+            RubricCheck(
+                name="Hard 16th-Combo Density",
+                category="Hard Discipline",
+                passed=c16_per_bar >= min_density,
+                value=f"{hard.cluster16_total} ({c16_per_bar:.1%}/bar)",
+                target=f">={min_density:.0%}/bar",
+            )
+        )
+        checks.append(
+            RubricCheck(
+                name="Hard Phrase Breathing Room (Max <1.5b Streak)",
+                category="Hard Discipline",
+                passed=hard.max_no_breath_streak <= 96,
+                value=f"{hard.max_no_breath_streak} notes",
+                target="<=96 notes",
             )
         )
 
@@ -837,6 +895,15 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
                         passed=cm.finale_big_pre_clearance_ok,
                         value="OK (>=0.5b)" if cm.finale_big_pre_clearance_ok else "CRAMPED (<0.5b)",
                         target=">=0.5b",
+                    )
+                )
+                checks.append(
+                    RubricCheck(
+                        name=f"{cname} Finale Strong-Beat Landing (Beat 1/3)",
+                        category="Finale & Cohesion",
+                        passed=cm.finale_strong_beat_ok,
+                        value=f"Beat {cm.finale_beat_in_meas + 1.0:.2f}",
+                        target="Beat 1 or Beat 3",
                     )
                 )
         if cm.active_measures >= 16:

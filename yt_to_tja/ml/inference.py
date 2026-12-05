@@ -121,6 +121,7 @@ def _gogo_probs_to_ranges(
     num_measures: int,
     ticks_per_meas: int = 48,
     bar_rms: Optional[np.ndarray] = None,
+    bpm: float = 140.0,
 ) -> List[Tuple[int, int]]:
     """Convert per-tick Go-Go probabilities into clean measure-aligned (start_m, end_m) spans.
 
@@ -144,7 +145,12 @@ def _gogo_probs_to_ranges(
 
     hi_thresh = 0.50
     lo_thresh = 0.36
-    min_len = 4 if num_measures >= 16 else 2
+    if num_measures < 16:
+        min_len = 2
+    elif num_measures >= 140 or bpm >= 175.0:
+        min_len = 6  # Prevent tiny ~4.5s Go-Go flickers on long / high-BPM tracks
+    else:
+        min_len = 4
 
     ranges: List[Tuple[int, int]] = []
     m = 0
@@ -520,8 +526,9 @@ def generate_tja_ml(
         ],
         dtype=np.float32,
     )
+    dom_bpm = _dominant_bpm(analysis)
     if config.enable_gogo_time:
-        gogo_ranges = _gogo_probs_to_ranges(gogo_probs, num_measures, ticks_per_meas, bar_rms=bar_rms)
+        gogo_ranges = _gogo_probs_to_ranges(gogo_probs, num_measures, ticks_per_meas, bar_rms=bar_rms, bpm=dom_bpm)
         if not gogo_ranges and analysis.gogo_ranges:
             gogo_ranges = list(analysis.gogo_ranges)
     else:
@@ -529,7 +536,6 @@ def generate_tja_ml(
 
     # Batch all requested difficulties together in a single KV-cached pass!
     # Use dominant (modal) BPM so slow ballad intros with #BPMCHANGE don't under-condition the main song.
-    dom_bpm = _dominant_bpm(analysis)
     B = len(ordered_difficulties)
     course_ids = torch.tensor([COURSE_TO_ID[d] for d in ordered_difficulties], device=device, dtype=torch.long)
     levels = torch.tensor(
@@ -596,6 +602,7 @@ def generate_tja_ml(
             gogo_ranges=gogo_ranges,
             config=config,
             ticks_per_meas=ticks_per_meas,
+            bpm=dom_bpm,
         )
 
     polished_map = _reconcile_ml_course_suite(

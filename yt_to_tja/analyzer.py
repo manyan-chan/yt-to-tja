@@ -700,27 +700,29 @@ def _detect_measure_energies_and_gogo(
             dedup.append((start, end))
     cleaned = dedup
 
-    # Guarantee at least 2 distinct Go-Go spans on long songs (>= 64 measures) if only 1 was found
-    if num_measures >= 64 and len(cleaned) == 1:
-        s0, e0 = cleaned[0]
-        # Look for the strongest 8-12 measure peak block in the uncovered half of the song
-        best_span: Optional[Tuple[int, int]] = None
-        best_val = 0.0
-        span_len = 12 if num_measures >= 80 else 8
-        for cand_s in range(8, num_measures - span_len - 4, 4):
-            cand_e = cand_s + span_len - 1
-            # Require at least 8 measures separation from existing Go-Go span
-            if not (cand_e < s0 - 8 or cand_s > e0 + 8):
-                continue
-            seg_e = norm_energies[cand_s : cand_e + 1]
-            if float(np.min(seg_e)) < 0.42:
-                continue
-            val = float(np.mean(blended[cand_s : cand_e + 1]))
-            if val > best_val:
-                best_val = val
-                best_span = (cand_s, cand_e)
-        if best_span is not None and best_val >= 0.48:
-            cleaned = sorted([cleaned[0], best_span], key=lambda r: r[0])
+    # Guarantee distinct multi-chorus Go-Go spans on long songs (>= 64 measures: 2 spans; >= 144 measures: up to 3)
+    target_spans = 3 if num_measures >= 144 else (2 if num_measures >= 64 else 1)
+    if num_measures >= 64 and 1 <= len(cleaned) < target_spans:
+        span_len = 16 if num_measures >= 128 else (12 if num_measures >= 80 else 8)
+        while len(cleaned) < target_spans:
+            best_span: Optional[Tuple[int, int]] = None
+            best_val = 0.0
+            for cand_s in range(8, num_measures - span_len - 4, 4):
+                cand_e = cand_s + span_len - 1
+                # Require at least 8 measures separation from every existing Go-Go span
+                if any(not (cand_e < s_ex - 8 or cand_s > e_ex + 8) for s_ex, e_ex in cleaned):
+                    continue
+                seg_e = norm_energies[cand_s : cand_e + 1]
+                if float(np.min(seg_e)) < 0.42:
+                    continue
+                val = float(np.mean(blended[cand_s : cand_e + 1]))
+                if val > best_val:
+                    best_val = val
+                    best_span = (cand_s, cand_e)
+            if best_span is not None and best_val >= 0.48:
+                cleaned = sorted(cleaned + [best_span], key=lambda r: r[0])
+            else:
+                break
 
     # Cap total Go-Go coverage at ~45% so Verse-vs-Chorus dynamics stay thrilling.
     # Trim oversized spans to their highest-energy core instead of dropping an entire chorus!
@@ -765,23 +767,48 @@ def _detect_measure_energies_and_gogo(
                     break
         cleaned = sorted(selected, key=lambda r: r[0])
 
-    # Ensure full-length songs (>= 24 bars) don't collapse to a tiny <18% Go-Go sliver
+    # Ensure full-length songs (>= 24 bars) don't collapse to a tiny <18% Go-Go sliver;
+    # on long songs (>= 72 bars) split the fallback into 2-3 distinct chorus chunks instead of 1 giant 48-bar block!
     min_target_bars = max(min_gogo_len, int(math.ceil(num_measures * 0.22)))
     total_gogo = sum(e - s + 1 for s, e in cleaned)
     if num_measures >= 24 and total_gogo < int(num_measures * 0.19):
-        span_len = min(max_gogo_bars, max(8, min_target_bars))
-        best_s = -1
-        best_v = -1.0
-        for cand_s in range(4, max(5, num_measures - span_len + 1)):
-            cand_e = cand_s + span_len - 1
-            if float(np.mean(norm_energies[cand_s : cand_e + 1])) < 0.42:
-                continue
-            val = _span_priority((cand_s, cand_e))
-            if val > best_v:
-                best_v = val
-                best_s = cand_s
-        if best_s >= 0:
-            cleaned = [(best_s, best_s + span_len - 1)]
+        if num_measures >= 72 and min_target_bars >= 24:
+            n_chunks = min(3, max(2, int(round(min_target_bars / 16.0))))
+            chunk_len = max(8, min(20, int(round(min_target_bars / float(n_chunks)))))
+            picked: List[Tuple[int, int]] = []
+            for _ in range(n_chunks):
+                best_s = -1
+                best_v = -1.0
+                for cand_s in range(4, max(5, num_measures - chunk_len - 2), 4):
+                    cand_e = cand_s + chunk_len - 1
+                    if any(not (cand_e < ps - 8 or cand_s > pe + 8) for ps, pe in picked):
+                        continue
+                    if float(np.mean(norm_energies[cand_s : cand_e + 1])) < 0.42:
+                        continue
+                    val = _span_priority((cand_s, cand_e))
+                    if val > best_v:
+                        best_v = val
+                        best_s = cand_s
+                if best_s >= 0:
+                    picked.append((best_s, best_s + chunk_len - 1))
+                else:
+                    break
+            if picked:
+                cleaned = sorted(picked, key=lambda r: r[0])
+        if sum(e - s + 1 for s, e in cleaned) < int(num_measures * 0.19):
+            span_len = min(max_gogo_bars, max(8, min_target_bars))
+            best_s = -1
+            best_v = -1.0
+            for cand_s in range(4, max(5, num_measures - span_len + 1)):
+                cand_e = cand_s + span_len - 1
+                if float(np.mean(norm_energies[cand_s : cand_e + 1])) < 0.42:
+                    continue
+                val = _span_priority((cand_s, cand_e))
+                if val > best_v:
+                    best_v = val
+                    best_s = cand_s
+            if best_s >= 0:
+                cleaned = [(best_s, best_s + span_len - 1)]
 
     return measure_energies, cleaned
 

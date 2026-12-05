@@ -168,6 +168,7 @@ def _assemble_course_from_masks(
 
         group_anchor: Dict[int, int] = {}
         group_clone_counts: Dict[int, int] = {}
+        max_group_clones = max(16, int(round(num_measures * 0.28)))
         for m in range(num_measures):
             m_start = m * subdivisions
             m_slice = grid[m_start : m_start + subdivisions]
@@ -179,7 +180,7 @@ def _assemble_course_from_masks(
             if has_groups and group_ids[m] >= 0:
                 gid = group_ids[m]
                 if gid in group_anchor:
-                    if group_clone_counts.get(gid, 0) < 16:
+                    if group_clone_counts.get(gid, 0) < max_group_clones:
                         ref = group_anchor[gid]
                         chosen_gid = gid
                 else:
@@ -711,42 +712,105 @@ def _assemble_course_from_masks(
     trimmed_count = min(len(raw_measures), last_nonempty + 2) if last_nonempty >= 0 else 1
     raw_measures = raw_measures[:trimmed_count]
 
-    # 6b. Official Namco Finale Grammar (66%-82% end on Big Note '3'/'4' or Roll/Balloon '8')!
+    # 6b. Official Namco Finale Grammar (Strong-Beat Beat-1/Beat-3 Big Note '3'/'4' or Roll/Balloon '8' + Closing Cadence)!
     if use_fun_sculpting and config.big_note_sensitivity > 0.01 and last_nonempty >= 0:
         final_body = list(raw_measures[last_nonempty][:-1])
         n_div = len(final_body)
-        # Number of grid steps representing 0.5 beat (e.g. 2 on 16-step, 6 on 48-step)
         half_beat_steps = max(1, int(round(n_div / 8.0))) if n_div >= 8 else 1
+        last_pos = -1
         for pos in range(n_div - 1, -1, -1):
-            ch = final_body[pos]
-            if ch != "0":
-                if ch in ("1", "2", "3", "4"):
-                    big_ch = "3" if ch in ("1", "3") else "4"
-                    # Ensure >= 0.5 beat pre-clearance before the finale Big Note
-                    if half_beat_steps >= 2:
-                        # Check for a cramped immediate hit within < 0.5 beat before pos
-                        cramped = [
-                            p
-                            for p in range(max(0, pos - half_beat_steps + 1), pos)
-                            if final_body[p] in ("1", "2", "3", "4")
-                        ]
-                        if cramped:
-                            # If pos is on an off-8th step and shifting onto the next 8th gives >= 0.5b clearance, shift
-                            shift = half_beat_steps - (pos % half_beat_steps) if (pos % half_beat_steps) != 0 else 0
-                            if (
-                                shift > 0
-                                and pos + shift < n_div
-                                and (pos + shift - cramped[-1]) >= half_beat_steps
-                                and all(final_body[k] == "0" for k in range(pos + 1, pos + shift + 1))
-                            ):
-                                final_body[pos] = "0"
-                                pos = pos + shift
-                            else:
-                                for p in cramped:
-                                    final_body[p] = "0"
-                    final_body[pos] = big_ch
-                    raw_measures[last_nonempty] = "".join(final_body) + ","
+            if final_body[pos] != "0":
+                last_pos = pos
                 break
+
+        if last_pos >= 0 and final_body[last_pos] in ("1", "2", "3", "4"):
+            big_ch = "3" if final_body[last_pos] in ("1", "3") else "4"
+            # Strong musical landings on 4/4 bars: Beat 1 (pos 0) or Beat 3 (pos n_div // 2)
+            mid_pos = (n_div // 2) if (n_div >= 4 and n_div % 2 == 0) else 0
+            strong_positions = {0, mid_pos}
+
+            target_m = last_nonempty
+            target_pos = last_pos
+            if last_pos not in strong_positions and n_div >= 4 and not any(c in "56789" for c in final_body):
+                # Anchor onto the strongest nearby musical landing (Beat 1 or Beat 3) and prune weak tail hits
+                cand_opts: List[Tuple[float, int, int]] = []
+                for cand_p in (0, mid_pos):
+                    if cand_p >= n_div:
+                        continue
+                    step_16 = int(round(cand_p * 16.0 / float(n_div))) if n_div > 0 else 0
+                    idx_s = last_nonempty * subdivisions + min(subdivisions - 1, step_16)
+                    e_rms = float(analysis.steps[idx_s].rms) if idx_s < len(analysis.steps) else 0.5
+                    e_ons = float(analysis.steps[idx_s].onset_strength) if idx_s < len(analysis.steps) else 0.5
+                    b1_bonus = 0.45 if cand_p == 0 else 0.0
+                    hit_bonus = 0.25 if final_body[cand_p] in ("1", "2", "3", "4") else 0.0
+                    prox_pen = -0.06 * abs(cand_p - last_pos) * (16.0 / float(max(4, n_div)))
+                    cand_opts.append((e_rms + 0.35 * e_ons + b1_bonus + hit_bonus + prox_pen, last_nonempty, cand_p))
+                # Also consider Beat 1 of the next bar if present and carries real audio energy
+                if last_nonempty + 1 < len(raw_measures) and last_pos > mid_pos:
+                    nxt_idx = (last_nonempty + 1) * subdivisions
+                    if nxt_idx < len(analysis.steps) and float(analysis.steps[nxt_idx].rms) >= 0.25 * max(
+                        1e-4, float(analysis.steps[last_nonempty * subdivisions].rms)
+                    ):
+                        e_rms = float(analysis.steps[nxt_idx].rms)
+                        e_ons = float(analysis.steps[nxt_idx].onset_strength)
+                        cand_opts.append((e_rms + 0.35 * e_ons + 0.55, last_nonempty + 1, 0))
+                if cand_opts:
+                    cand_opts.sort(reverse=True)
+                    _, target_m, target_pos = cand_opts[0]
+
+            if target_m != last_nonempty:
+                # Place Beat-1 Big Note cleanly on the next bar (keep current bar as closing lead-in)
+                nxt_body = list(raw_measures[target_m][:-1])
+                if not nxt_body or nxt_body == ["0"]:
+                    nxt_body = ["0", "0", "0", "0"]
+                nxt_body[0] = "3" if big_ch == "3" else "4"
+                for k_t in range(1, len(nxt_body)):
+                    nxt_body[k_t] = "0"
+                raw_measures[target_m] = "".join(nxt_body) + ","
+                last_nonempty = target_m
+                target_pos = 0
+                final_body = nxt_body
+                n_div = len(final_body)
+                half_beat_steps = max(1, int(round(n_div / 8.0))) if n_div >= 8 else 1
+            else:
+                # Prune trailing weak tail hits after the strong-beat landing
+                for k_t in range(target_pos + 1, n_div):
+                    if final_body[k_t] in ("1", "2", "3", "4"):
+                        final_body[k_t] = "0"
+                if target_pos == 0 and final_body[0] in ("1", "3"):
+                    big_ch = "3"
+                # Ensure >= 0.5 beat pre-clearance before the finale Big Note
+                if half_beat_steps >= 2:
+                    for p in range(max(0, target_pos - half_beat_steps + 1), target_pos):
+                        if final_body[p] in ("1", "2", "3", "4"):
+                            final_body[p] = "0"
+                final_body[target_pos] = big_ch
+                raw_measures[last_nonempty] = "".join(final_body) + ","
+
+            # Shape a clean closing 3-note 16th pickup cadence on Hard/Oni/Edit into Beat-1 finale
+            if (
+                preset.name in ("Hard", "Oni", "Edit")
+                and target_pos == 0
+                and last_nonempty >= 2
+                and last_nonempty < len(raw_measures)
+            ):
+                prev_raw = raw_measures[last_nonempty - 1][:-1]
+                if len(prev_raw) == 16 and not any(c in "5678934" for c in prev_raw[8:]):
+                    # Check if prev bar has active notes and doesn't already end with a 16th pickup
+                    prev_hits_tail = [p for p in range(8, 16) if prev_raw[p] in ("1", "2", "3", "4")]
+                    has_16th_tail = any((prev_hits_tail[i + 1] - prev_hits_tail[i]) == 1 for i in range(len(prev_hits_tail) - 1))
+                    if (not has_16th_tail) and sum(1 for c in prev_raw if c in "1234") >= 2:
+                        p_body = list(prev_raw)
+                        p_body[11] = "0"  # Strict 3-note cluster boundary
+                        if preset.name == "Hard":
+                            p_ch = "2" if big_ch == "3" else "1"
+                            p_body[12], p_body[13], p_body[14], p_body[15] = p_ch, p_ch, p_ch, "0"
+                        else:
+                            if big_ch == "3":
+                                p_body[12], p_body[13], p_body[14], p_body[15] = "1", "1", "2", "0"
+                            else:
+                                p_body[12], p_body[13], p_body[14], p_body[15] = "2", "2", "1", "0"
+                        raw_measures[last_nonempty - 1] = "".join(p_body) + ","
 
     # 6c. Final local Big-Note window cap (<=2/bar, <=4 per 4-bar window) & hard budget safety (preserving finale)
     if config.big_note_sensitivity > 0.01 and raw_measures:
