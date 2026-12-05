@@ -544,3 +544,18 @@ def test_gradio_html_escaping_and_cli_eval_flag():
     assert parsed.run_eval is True
     assert parsed.difficulties == ["Oni", "Edit"]
 
+
+def test_load_resumed_history_preserves_prior_epochs(tmp_path: Path):
+    import json
+    from yt_to_tja.ml.train import _load_resumed_history
+
+    hp = tmp_path / "train_history.json"
+    hp.write_text(
+        json.dumps([{"epoch": 1, "val_note": 0.2}, {"epoch": 2, "val_note": 0.15}, {"epoch": 3, "val_note": 0.14}]),
+        encoding="utf-8",
+    )
+    resumed = _load_resumed_history(hp, start_epoch=3)
+    assert [r["epoch"] for r in resumed] == [1, 2]
+    assert _load_resumed_history(tmp_path / "missing.json", start_epoch=2) == []
+
+

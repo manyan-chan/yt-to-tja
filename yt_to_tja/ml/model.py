@@ -313,7 +313,11 @@ class TaikoChartTransformer(nn.Module):
         return enc_out, gogo_logits
 
     def _predict_gogo(self, enc_out: torch.Tensor) -> torch.Tensor:
-        """Predict per-tick Go-Go logits [B, T], optionally via measure-level mean+max pooling."""
+        """Predict per-tick Go-Go logits [B, T], optionally via fixed-block measure mean+max pooling.
+
+        Note: pooling uses fixed ``gogo_pool_size`` (48-tick) blocks, which aligns cleanly with 4/4
+        barlines (including all live inference) but spans barlines on non-4/4 training meters (3/4, 5/4).
+        """
         if not self.cfg.gogo_pooling:
             return self.gogo_head(enc_out).squeeze(-1)
 

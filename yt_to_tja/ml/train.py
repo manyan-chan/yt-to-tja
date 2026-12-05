@@ -487,6 +487,7 @@ def evaluate_autoregressive_namco(
     raw_scores: List[float] = []
     pol_scores: List[float] = []
     pol_passes = 0
+    pol_fail_counts: Counter = Counter()
     raw_oni_alt: List[int] = []
     raw_oni_odd: List[float] = []
     raw_gogo_lifts: List[float] = []
@@ -614,6 +615,10 @@ def evaluate_autoregressive_namco(
         pol_scores.append(pol_rep.score)
         if pol_rep.passed:
             pol_passes += 1
+        else:
+            for chk in pol_rep.checks:
+                if not chk.passed:
+                    pol_fail_counts[f"{chk.category}/{chk.name}"] += 1
 
         oni_raw = raw_rep.courses.get("Oni")
         if oni_raw is not None:
@@ -634,7 +639,21 @@ def evaluate_autoregressive_namco(
         "raw_oni_max_alt": round(float(np.mean(raw_oni_alt)), 2) if raw_oni_alt else 0.0,
         "raw_oni_odd_ratio": round(float(np.mean(raw_oni_odd)), 3) if raw_oni_odd else 0.0,
         "raw_gogo_lift": round(float(np.mean(raw_gogo_lifts)), 3) if raw_gogo_lifts else 0.0,
+        "top_failed_checks": dict(pol_fail_counts.most_common(5)),
     }
+
+
+def _load_resumed_history(history_path: Path, start_epoch: int) -> List[Dict[str, Any]]:
+    """Load prior training history rows (< start_epoch) when resuming so earlier epochs are preserved."""
+    if not history_path.exists():
+        return []
+    try:
+        loaded = json.loads(history_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+            return [row for row in loaded if isinstance(row, dict) and int(row.get("epoch", 0)) < start_epoch]
+    except Exception:
+        pass
+    return []
 
 
 def train(args: argparse.Namespace) -> None:
@@ -763,7 +782,11 @@ def train(args: argparse.Namespace) -> None:
             scheduler.load_state_dict(ckpt["scheduler_state"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         best_val_score = float(ckpt.get("best_val_loss", float("inf")))
-        print(f"[train] Resumed from {args.resume} at epoch {start_epoch} (best_val_score={best_val_score:.4f})")
+        history = _load_resumed_history(history_path, start_epoch)
+        print(
+            f"[train] Resumed from {args.resume} at epoch {start_epoch} "
+            f"(best_val_score={best_val_score:.4f}, preserved_history={len(history)} epochs)"
+        )
 
     global_step = (start_epoch - 1) * len(train_loader)
     t_train_start = time.time()
@@ -774,6 +797,7 @@ def train(args: argparse.Namespace) -> None:
         tr_loss_sum = 0.0
         tr_note_sum = 0.0
         tr_gogo_sum = 0.0
+        tr_gogo_w_sum = 0.0
         n_steps = 0
 
         for step_i, batch in enumerate(train_loader):
@@ -810,6 +834,7 @@ def train(args: argparse.Namespace) -> None:
             tr_loss_sum += float(loss.item())
             tr_note_sum += float(n_loss.item())
             tr_gogo_sum += float(g_loss.item())
+            tr_gogo_w_sum += float(gogo_w.mean().item())
             n_steps += 1
             global_step += 1
 
@@ -819,7 +844,10 @@ def train(args: argparse.Namespace) -> None:
 
         tr_loss = tr_loss_sum / max(1, n_steps)
         tr_note = tr_note_sum / max(1, n_steps)
-        tr_gogo = tr_gogo_sum / max(1, n_steps)
+        tr_gogo_weighted = tr_gogo_sum / max(1, n_steps)
+        # Rescale weighted train_gogo back to 1x BCE scale so it compares directly with val_gogo
+        tr_gogo_w_mean = tr_gogo_w_sum / max(1, n_steps)
+        tr_gogo = tr_gogo_weighted / max(1e-6, tr_gogo_w_mean)
 
         # Select best checkpoint prioritizing val_note while guarding against Go-Go drift
         val_select = val_metrics["note_loss"] + args.val_gogo_select_weight * val_metrics["gogo_loss"]
@@ -833,6 +861,7 @@ def train(args: argparse.Namespace) -> None:
             "train_loss": round(tr_loss, 4),
             "train_note": round(tr_note, 4),
             "train_gogo": round(tr_gogo, 4),
+            "train_gogo_weighted": round(tr_gogo_weighted, 4),
             "val_loss": round(val_metrics["loss"], 4),
             "val_note": round(val_metrics["note_loss"], 4),
             "val_gogo": round(val_metrics["gogo_loss"], 4),
@@ -871,6 +900,12 @@ def train(args: argparse.Namespace) -> None:
             )
             if gen_metrics:
                 row["val_gen"] = gen_metrics
+                top_fails = gen_metrics.get("top_failed_checks") or {}
+                fail_str = (
+                    " | top_fails=" + ", ".join(f"{k}({v})" for k, v in top_fails.items())
+                    if top_fails
+                    else ""
+                )
                 print(
                     f"  [VAL-GEN ({gen_metrics['n_songs']} songs, {time.time() - gen_t0:.1f}s)] "
                     f"raw_namco={gen_metrics['raw_namco_score']:.1f} | "
@@ -878,7 +913,7 @@ def train(args: argparse.Namespace) -> None:
                     f"(pass={gen_metrics['pol_pass_rate'] * 100:.0f}%) | "
                     f"raw_oni_alt={gen_metrics['raw_oni_max_alt']:.1f} "
                     f"raw_odd={gen_metrics['raw_oni_odd_ratio']:.2f} "
-                    f"raw_gogo_lift={gen_metrics['raw_gogo_lift']:.2f}x",
+                    f"raw_gogo_lift={gen_metrics['raw_gogo_lift']:.2f}x{fail_str}",
                     flush=True,
                 )
 
@@ -932,6 +967,12 @@ def train(args: argparse.Namespace) -> None:
                 max_songs=args.eval_gen_songs,
             )
             if test_gen:
+                top_fails = test_gen.get("top_failed_checks") or {}
+                fail_str = (
+                    " | top_fails=" + ", ".join(f"{k}({v})" for k, v in top_fails.items())
+                    if top_fails
+                    else ""
+                )
                 print(
                     f"[TEST-GEN ({test_gen['n_songs']} songs)] "
                     f"raw_namco={test_gen['raw_namco_score']:.1f} | "
@@ -939,7 +980,7 @@ def train(args: argparse.Namespace) -> None:
                     f"(pass={test_gen['pol_pass_rate'] * 100:.0f}%) | "
                     f"raw_oni_alt={test_gen['raw_oni_max_alt']:.1f} "
                     f"raw_odd={test_gen['raw_oni_odd_ratio']:.2f} "
-                    f"raw_gogo_lift={test_gen['raw_gogo_lift']:.2f}x",
+                    f"raw_gogo_lift={test_gen['raw_gogo_lift']:.2f}x{fail_str}",
                     flush=True,
                 )
 
