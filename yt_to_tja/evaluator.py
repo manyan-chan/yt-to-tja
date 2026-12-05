@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from yt_to_tja.generator import validate_tja
+from yt_to_tja.validator import validate_tja
 
 
 @dataclass
@@ -76,7 +76,12 @@ class CourseEvalMetrics:
     score_init_shinuchi: int = 0
     active_measures: int = 0
     max_alt_chain: int = 0
+    max_same_color_chain: int = 0
     big_in_running_8ths_ratio: float = 0.0
+    max_big_notes_per_bar: int = 0
+    max_big_notes_per_4bars: int = 0
+    finale_big_pre_clearance_ok: bool = True
+    leading_blip_gap_bars: int = 0
 
 
 @dataclass
@@ -225,6 +230,9 @@ def _evaluate_single_course(
     # Timeline note dicts
     all_events: List[Dict[str, object]] = []
     nonempty_raws: List[str] = []
+    big_per_bar: List[int] = []
+    bar_hit_counts: List[int] = []
+    bar_has_any_event: List[bool] = []
     gogo_sec = 0.0
     nongogo_sec = 0.0
     gogo_active_sec = 0.0
@@ -305,6 +313,9 @@ def _evaluate_single_course(
 
         has_hits_in_bar = any(c in "1234" for c in raw_chars)
         has_roll_in_bar = any(c in "56789" for c in raw_chars)
+        big_per_bar.append(sum(1 for c in raw_chars if c in "34"))
+        bar_hit_counts.append(sum(1 for c in raw_chars if c in "1234"))
+        bar_has_any_event.append(has_hits_in_bar or has_roll_in_bar)
         if has_hits_in_bar:
             nonempty_raws.append(raw_chars)
         bar_dur = t_sec - m_start_sec
@@ -317,6 +328,37 @@ def _evaluate_single_course(
             nongogo_sec += bar_dur
             if has_hits_in_bar and not has_roll_in_bar:
                 nongogo_active_sec += bar_dur
+
+    if big_per_bar:
+        metrics.max_big_notes_per_bar = max(big_per_bar)
+        if len(big_per_bar) <= 4:
+            metrics.max_big_notes_per_4bars = sum(big_per_bar)
+        else:
+            metrics.max_big_notes_per_4bars = max(
+                sum(big_per_bar[i : i + 4]) for i in range(len(big_per_bar) - 3)
+            )
+
+    # Detect isolated leading intro blips separated by >=4 empty bars before sustained charting starts
+    if len(bar_has_any_event) >= 16:
+        sustained_m: Optional[int] = None
+        for m_i in range(len(bar_hit_counts)):
+            win_end = min(len(bar_hit_counts), m_i + 4)
+            active_hit_bars = sum(1 for k in range(m_i, win_end) if bar_hit_counts[k] > 0)
+            total_win_hits = sum(bar_hit_counts[m_i:win_end])
+            if bar_hit_counts[m_i] > 0 and (active_hit_bars >= 2 or total_win_hits >= 4):
+                sustained_m = m_i
+                break
+        if sustained_m is not None and sustained_m > 0:
+            active_idx = [m_i for m_i, has_ev in enumerate(bar_has_any_event) if has_ev]
+            max_lead_gap = 0
+            for pos_a, m_a in enumerate(active_idx):
+                if m_a >= sustained_m:
+                    break
+                if pos_a + 1 < len(active_idx):
+                    gap_bars = active_idx[pos_a + 1] - m_a - 1
+                    if gap_bars > max_lead_gap:
+                        max_lead_gap = gap_bars
+            metrics.leading_blip_gap_bars = max_lead_gap
 
     metrics.active_measures = len(nonempty_raws)
     if nonempty_raws:
@@ -336,6 +378,8 @@ def _evaluate_single_course(
     hits = [ev for ev in all_events if str(ev["ch"]) in ("1", "2", "3", "4")]
     if not hits:
         return metrics
+    if metrics.finale_char in ("3", "4") and len(hits) >= 2:
+        metrics.finale_big_pre_clearance_ok = (float(hits[-1]["t_beat"]) - float(hits[-2]["t_beat"])) >= 0.48
 
     metrics.total_notes = len(hits)
     dur_play = max(float(hits[-1]["t_sec"]) - float(hits[0]["t_sec"]), 1.0)
@@ -393,6 +437,7 @@ def _evaluate_single_course(
     t16_same = t16_tot = 0
     t8_sw = t8_tot = 0
     max_alt = cur_alt = 1
+    max_same = cur_same = 1
     clusters16: List[List[int]] = []
     cur16: List[int] = [0]
 
@@ -420,6 +465,12 @@ def _evaluate_single_course(
                 max_alt = cur_alt
         else:
             cur_alt = 1
+        if c_prev == c_cur and dt <= 4.05:
+            cur_same += 1
+            if cur_same > max_same:
+                max_same = cur_same
+        else:
+            cur_same = 1
         if abs(dt - 0.5) < 0.03:
             t8_tot += 1
             if c_prev != c_cur:
@@ -437,6 +488,7 @@ def _evaluate_single_course(
         clusters16.append(cur16)
 
     metrics.max_alt_chain = max_alt
+    metrics.max_same_color_chain = max_same
     if big_checked:
         metrics.big_post_clearance_ok_rate = big_ok / float(big_checked)
         metrics.big_in_running_8ths_ratio = big_in_8th_stream / float(big_checked)
@@ -679,6 +731,7 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
     hps_caps = {"Easy": 6.5, "Normal": 8.5, "Hard": 11.5, "Oni": 14.5, "Edit": 16.0}
     big_density_caps = {"Easy": 0.22, "Normal": 0.16, "Hard": 0.11, "Oni": 0.085, "Edit": 0.065}
     alt_chain_caps = {"Easy": 6, "Normal": 6, "Hard": 7, "Oni": 8, "Edit": 10}
+    same_color_caps = {"Easy": 16, "Normal": 14, "Hard": 12, "Oni": 10, "Edit": 10}
     for cname, cm in courses.items():
         if cm.total_notes >= 24:
             alt_cap = alt_chain_caps.get(cname, 8)
@@ -689,6 +742,16 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
                     passed=cm.max_alt_chain <= alt_cap,
                     value=f"max {cm.max_alt_chain} notes",
                     target=f"<={alt_cap} notes",
+                )
+            )
+            same_cap = same_color_caps.get(cname, 12)
+            checks.append(
+                RubricCheck(
+                    name=f"{cname} Max Monochrome Run (D-D-D)",
+                    category="Color Flow",
+                    passed=cm.max_same_color_chain <= same_cap,
+                    value=f"max {cm.max_same_color_chain} notes",
+                    target=f"<={same_cap} notes",
                 )
             )
         if cm.total_notes > 0 and cm.big_note_ratio > 0:
@@ -710,6 +773,16 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
                         passed=cm.big_note_ratio <= b_cap,
                         value=f"{cm.big_note_ratio:.1%}",
                         target=f"<={b_cap:.1%}",
+                    )
+                )
+            if cm.total_notes >= 40:
+                checks.append(
+                    RubricCheck(
+                        name=f"{cname} Big-Note Local Burst Cap",
+                        category="Big-Note Placement",
+                        passed=(cm.max_big_notes_per_bar <= 2 and cm.max_big_notes_per_4bars <= 4),
+                        value=f"max {cm.max_big_notes_per_bar}/bar, {cm.max_big_notes_per_4bars}/4-bars",
+                        target="<=2/bar, <=4/4-bars",
                     )
                 )
             if cname in ("Hard", "Oni") and cm.total_notes >= 60:
@@ -754,6 +827,26 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
                     passed=cm.finale_char in ("3", "4", "8"),
                     value=f"'{cm.finale_char}'",
                     target="3, 4, or 8",
+                )
+            )
+            if cm.finale_char in ("3", "4"):
+                checks.append(
+                    RubricCheck(
+                        name=f"{cname} Finale Big-Note Pre-Clearance (>=0.5b)",
+                        category="Finale & Cohesion",
+                        passed=cm.finale_big_pre_clearance_ok,
+                        value="OK (>=0.5b)" if cm.finale_big_pre_clearance_ok else "CRAMPED (<0.5b)",
+                        target=">=0.5b",
+                    )
+                )
+        if cm.active_measures >= 16:
+            checks.append(
+                RubricCheck(
+                    name=f"{cname} Clean Intro Entry (No Isolated Blip)",
+                    category="Finale & Cohesion",
+                    passed=cm.leading_blip_gap_bars < 4,
+                    value=f"{cm.leading_blip_gap_bars} empty bars" if cm.leading_blip_gap_bars > 0 else "clean",
+                    target="<4 empty bars",
                 )
             )
     if oni and oni.active_measures >= 24 and oni.gogo_measures:

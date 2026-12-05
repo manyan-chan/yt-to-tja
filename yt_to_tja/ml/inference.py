@@ -397,6 +397,60 @@ def assemble_tja_from_tokens(
     return "\n".join(lines) + "\n", all_stats
 
 
+def _infer_ml_conditioning_level(
+    diff_name: str,
+    bpm: float,
+    audio_feats_np: np.ndarray,
+    genre: str,
+    sensitivity: float = 0.5,
+) -> int:
+    """Infer an authentic Namco conditioning star level (1..10) from tempo, onset intensity, and genre.
+
+    Prevents high-BPM boss tracks (e.g. 191 BPM Game Music) from being under-conditioned at Oni Lv 8,
+    allowing the Transformer's learned Lv 9-10 complex 5/7/9-note compound vocabulary to shine.
+    """
+    base = DEFAULT_DIFFICULTY_PRESETS[diff_name].default_level
+    if diff_name == "Easy":
+        return int(np.clip(round(base + (0.6 if bpm >= 175 else 0.0)), 2, 4))
+    if diff_name == "Normal":
+        return int(np.clip(round(base + (0.8 if bpm >= 175 else 0.0)), 4, 6))
+
+    # Measure active onset-flux intensity (top quartile mean of positive spectral flux channels)
+    flux_score = 0.0
+    if audio_feats_np is not None and len(audio_feats_np) > 0 and audio_feats_np.shape[1] >= 192:
+        flux = np.mean(audio_feats_np[:, 144:192].astype(np.float32), axis=1)
+        q75 = float(np.percentile(flux, 75))
+        flux_score = float(np.clip((q75 - 0.15) * 2.5, -0.4, 0.8))
+
+    bpm_bonus = 0.0
+    if bpm >= 180.0:
+        bpm_bonus = 1.6
+    elif bpm >= 165.0:
+        bpm_bonus = 1.1
+    elif bpm >= 150.0:
+        bpm_bonus = 0.7
+    elif bpm >= 135.0:
+        bpm_bonus = 0.3
+    elif bpm <= 110.0:
+        bpm_bonus = -0.6
+
+    g = (genre or "").lower()
+    genre_bonus = 0.45 if any(k in g for k in ("game", "namco", "vocaloid", "classic")) else 0.0
+    if "child" in g or "folk" in g:
+        genre_bonus = -0.7
+
+    sens_bonus = (sensitivity - 0.5) * 1.4
+    delta = bpm_bonus + flux_score + genre_bonus + sens_bonus
+
+    if diff_name == "Hard":
+        return int(np.clip(round(base + 0.80 * delta), 5, 8))
+    if diff_name == "Oni":
+        return int(np.clip(round(base + delta), 7, 10))
+    if diff_name == "Edit":
+        return int(np.clip(round(max(9.0, base + 0.5 * delta)), 9, 10))
+    return base
+
+
 def generate_tja_ml(
     audio_path: Path,
     metadata: SongMetadata,
@@ -462,7 +516,18 @@ def generate_tja_ml(
     course_ids = torch.tensor([COURSE_TO_ID[d] for d in ordered_difficulties], device=device, dtype=torch.long)
     levels = torch.tensor(
         [
-            int(config.level_overrides.get(d, DEFAULT_DIFFICULTY_PRESETS[d].default_level))
+            int(
+                config.level_overrides.get(
+                    d,
+                    _infer_ml_conditioning_level(
+                        d,
+                        bpm=analysis.bpm,
+                        audio_feats_np=audio_feats_np,
+                        genre=config.genre,
+                        sensitivity=config.sensitivity,
+                    ),
+                )
+            )
             for d in ordered_difficulties
         ],
         device=device,

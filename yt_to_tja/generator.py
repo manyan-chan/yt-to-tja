@@ -488,14 +488,37 @@ def _assemble_course_from_masks(
     # 6b. Official Namco Finale Grammar (66%-82% end on Big Note '3'/'4' or Roll/Balloon '8')!
     if use_fun_sculpting and config.big_note_sensitivity > 0.01 and last_nonempty >= 0:
         final_body = list(raw_measures[last_nonempty][:-1])
-        for pos in range(len(final_body) - 1, -1, -1):
+        n_div = len(final_body)
+        # Number of grid steps representing 0.5 beat (e.g. 2 on 16-step, 6 on 48-step)
+        half_beat_steps = max(1, int(round(n_div / 8.0))) if n_div >= 8 else 1
+        for pos in range(n_div - 1, -1, -1):
             ch = final_body[pos]
             if ch != "0":
-                if ch == "1":
-                    final_body[pos] = "3"
-                    raw_measures[last_nonempty] = "".join(final_body) + ","
-                elif ch == "2":
-                    final_body[pos] = "4"
+                if ch in ("1", "2", "3", "4"):
+                    big_ch = "3" if ch in ("1", "3") else "4"
+                    # Ensure >= 0.5 beat pre-clearance before the finale Big Note
+                    if half_beat_steps >= 2:
+                        # Check for a cramped immediate hit within < 0.5 beat before pos
+                        cramped = [
+                            p
+                            for p in range(max(0, pos - half_beat_steps + 1), pos)
+                            if final_body[p] in ("1", "2", "3", "4")
+                        ]
+                        if cramped:
+                            # If pos is on an off-8th step and shifting onto the next 8th gives >= 0.5b clearance, shift
+                            shift = half_beat_steps - (pos % half_beat_steps) if (pos % half_beat_steps) != 0 else 0
+                            if (
+                                shift > 0
+                                and pos + shift < n_div
+                                and (pos + shift - cramped[-1]) >= half_beat_steps
+                                and all(final_body[k] == "0" for k in range(pos + 1, pos + shift + 1))
+                            ):
+                                final_body[pos] = "0"
+                                pos = pos + shift
+                            else:
+                                for p in cramped:
+                                    final_body[p] = "0"
+                    final_body[pos] = big_ch
                     raw_measures[last_nonempty] = "".join(final_body) + ","
                 break
 

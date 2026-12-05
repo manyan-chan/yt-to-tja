@@ -559,3 +559,149 @@ def test_load_resumed_history_preserves_prior_epochs(tmp_path: Path):
     assert _load_resumed_history(tmp_path / "missing.json", start_epoch=2) == []
 
 
+def test_polish_breaks_long_monochrome_don_walls_with_musical_subphrases():
+    nm = 20
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, -3] = 0.4  # low
+    feats[:, -1] = 0.7  # high
+    cfg = ChartConfig(difficulties=["Normal", "Hard"], drumroll_sensitivity=0.0)
+
+    # 80 consecutive solid-Don 8th notes on Hard (with 3-note 16th clusters inside)
+    hard_raw = np.zeros(T, dtype=np.int64)
+    for m in range(nm):
+        base = m * 48
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            hard_raw[base + off] = TOK_DON
+        if m % 4 == 3:
+            hard_raw[base + 27] = TOK_DON  # 3-note 16th cluster at ticks 24, 27, 30
+
+    pol = _polish_ml_course_tokens(hard_raw, "Hard", nm, feats, [], cfg)
+    hits = np.where((pol >= TOK_DON) & (pol <= TOK_BIG_KA))[0]
+    max_same = cur_same = 1
+    for k in range(1, len(hits)):
+        c_prev = 0 if pol[hits[k - 1]] in (TOK_DON, TOK_BIG_DON) else 1
+        c_cur = 0 if pol[hits[k]] in (TOK_DON, TOK_BIG_DON) else 1
+        if c_cur == c_prev:
+            cur_same += 1
+            max_same = max(max_same, cur_same)
+        else:
+            cur_same = 1
+    assert max_same <= 8
+    # Verify Hard 16th clusters remain 100% single-color
+    from yt_to_tja.ml.polish import _find_16th_clusters
+
+    for cl in _find_16th_clusters(pol):
+        cols = {0 if pol[t] in (TOK_DON, TOK_BIG_DON) else 1 for t in cl}
+        assert len(cols) == 1
+
+
+def test_polish_and_evaluator_local_big_note_cap_intro_blips_and_finale_clearance():
+    import subprocess
+    import sys
+
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+
+    # 1. Verify standalone evaluator does not pull in yt_dlp (imports validate_tja from validator)
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, yt_to_tja.evaluator; assert 'yt_dlp' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"evaluator imported yt_dlp: {res.stderr}"
+
+    nm = 48
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, -4] = 0.8
+    cfg = ChartConfig(difficulties=["Hard", "Oni"], drumroll_sensitivity=0.0)
+
+    # 2. Hard: stray intro blip at m=3 followed by 14 empty bars, plus a 4-bar Big-Note hallucination burst (12 big notes in 4 bars, <11% global!)
+    hard_raw = np.zeros(T, dtype=np.int64)
+    hard_raw[3 * 48 + 36] = TOK_DON  # Isolated intro blip -> 14 empty bars before m=18
+    for m in range(18, nm - 1):
+        base = m * 48
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            hard_raw[base + off] = TOK_DON if (off % 12 == 0) else TOK_KA
+    # Dump 3 Big Notes per bar across bars 30..33 (12 in 4 bars, ~4.8% global)
+    for m in range(30, 34):
+        base = m * 48
+        hard_raw[base : base + 48] = TOK_EMPTY
+        hard_raw[base] = TOK_BIG_DON
+        hard_raw[base + 12] = TOK_BIG_KA
+        hard_raw[base + 24] = TOK_BIG_DON
+        hard_raw[base + 36] = TOK_KA
+
+    # 3. Oni: two stray intro blips (m=3 and m=11), dense body, and cramped 16th finale (12222 at m=47)
+    oni_raw = np.zeros(T, dtype=np.int64)
+    oni_raw[3 * 48 + 36] = TOK_BIG_KA
+    oni_raw[11 * 48 + 36] = TOK_BIG_KA
+    for m in range(20, nm - 1):
+        base = m * 48
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            oni_raw[base + off] = TOK_DON if (off % 12 == 0) else TOK_KA
+    # Cramped 12222 finale landing on Beat 2 (ticks 0, 3, 6, 9, 12)
+    fin_base = (nm - 1) * 48
+    for off, tk in ((0, TOK_DON), (3, TOK_KA), (6, TOK_KA), (9, TOK_KA), (12, TOK_KA)):
+        oni_raw[fin_base + off] = tk
+
+    def _wrap_tja(hard_arr: np.ndarray, oni_arr: np.ndarray) -> str:
+        lines = [
+            "TITLE:Local Cap & Intro Test",
+            "SUBTITLE:--Unit Test",
+            "BPM:180.00",
+            "WAVE:audio.ogg",
+            "OFFSET:0.000",
+            "DEMOSTART:0.00",
+            "GENRE:Game Music",
+            "SCOREMODE:2",
+            "",
+        ]
+        for cname, lvl, arr in (("Hard", 7, hard_arr), ("Oni", 10, oni_arr)):
+            lines.extend([f"COURSE:{cname}", f"LEVEL:{lvl}", "BALLOON:", "SCOREINIT:400,1200", "SCOREDIFF:100", "", "#START"])
+            for m in range(nm):
+                lines.append(compress_measure_tokens(arr[m * 48 : (m + 1) * 48]) + ",")
+            lines.extend(["#END", ""])
+        return "\n".join(lines)
+
+    # Raw chart must be caught by evaluator checks!
+    raw_rep = evaluate_tja_namco_quality(_wrap_tja(hard_raw, oni_raw))
+    assert raw_rep.courses["Hard"].max_big_notes_per_bar == 3
+    assert raw_rep.courses["Hard"].max_big_notes_per_4bars == 12
+    assert raw_rep.courses["Hard"].leading_blip_gap_bars == 14
+    assert raw_rep.courses["Oni"].leading_blip_gap_bars == 8
+    raw_by_name = {c.name: c for c in raw_rep.checks}
+    assert not raw_by_name["Hard Big-Note Local Burst Cap"].passed
+    assert not raw_by_name["Hard Clean Intro Entry (No Isolated Blip)"].passed
+    assert not raw_by_name["Oni Clean Intro Entry (No Isolated Blip)"].passed
+
+    # Polished chart must pass all three!
+    hard_pol = _polish_ml_course_tokens(hard_raw, "Hard", nm, feats, [(24, 35)], cfg)
+    oni_pol = _polish_ml_course_tokens(oni_raw, "Oni", nm, feats, [(24, 35)], cfg)
+    pol_tja = _wrap_tja(hard_pol, oni_pol)
+    assert validate_tja(pol_tja) == []
+    pol_rep = evaluate_tja_namco_quality(pol_tja)
+    pol_by_name = {c.name: c for c in pol_rep.checks}
+
+    assert pol_rep.courses["Hard"].max_big_notes_per_bar <= 2
+    assert pol_rep.courses["Hard"].max_big_notes_per_4bars <= 4
+    assert pol_rep.courses["Hard"].leading_blip_gap_bars == 0
+    assert pol_by_name["Hard Big-Note Local Burst Cap"].passed
+    assert pol_by_name["Hard Clean Intro Entry (No Isolated Blip)"].passed
+
+    assert pol_rep.courses["Oni"].leading_blip_gap_bars == 0
+    assert pol_rep.courses["Oni"].finale_char in ("3", "4")
+    assert pol_rep.courses["Oni"].finale_big_pre_clearance_ok
+    assert pol_by_name["Oni Clean Intro Entry (No Isolated Blip)"].passed
+    assert pol_by_name["Oni Finale Big-Note Pre-Clearance (>=0.5b)"].passed
+    # Specifically verify Oni finale 12222 -> 12204 (ticks 0, 3, 6, 12; tick 9 cleared)
+    assert compress_measure_tokens(oni_pol[fin_base : fin_base + 48]) == "1220400000000000"
+
+
+
+
