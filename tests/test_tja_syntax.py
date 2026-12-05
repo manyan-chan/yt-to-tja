@@ -1014,9 +1014,13 @@ def test_big_notes_offbeat_8th_three_note_runs_and_strict_clearance():
 
     oni_block = tja_text.split("COURSE:Oni", 1)[1]
     oni_ms = [ln.strip()[:-1] for ln in oni_block.splitlines() if ln.strip().endswith(",")]
-    # Bar 7 should contain a same-color 3-note Big run (333 or 444)
+    # Bar 7 should contain a same-color 2-note Big climax accent (<=2/bar local burst cap)
     b7_bigs = [c for c in oni_ms[7] if c in ("3", "4")]
-    assert len(b7_bigs) == 3 and len(set(b7_bigs)) == 1, f"Expected same-color 3-note Big run on m7, got {oni_ms[7]}"
+    assert len(b7_bigs) == 2 and len(set(b7_bigs)) == 1, f"Expected same-color 2-note Big climax on m7, got {oni_ms[7]}"
+    for cname, cm in report.courses.items():
+        assert cm.max_big_notes_per_bar <= 2 and cm.max_big_notes_per_4bars <= 4, (
+            f"{cname} exceeded Big-Note local burst cap: {cm.max_big_notes_per_bar}/bar, {cm.max_big_notes_per_4bars}/4-bars"
+        )
     # Bar 9 step 6 should allow a syncopated 8th off-beat Big Note!
     assert oni_ms[9][6] in ("3", "4"), f"Expected syncopated 8th off-beat Big Note at m9[6], got {oni_ms[9]}"
 
@@ -1549,6 +1553,143 @@ def test_iconic_gogo_hook_color_lock_and_lift_self_balancing():
     # Bars 12 and 14 (lag-2 inside Go-Go) should share exact or cleanly color-inverted hook!
     inv12 = oni_ms[12].translate(str.maketrans("1234", "2143"))
     assert oni_ms[14] in (oni_ms[12], inv12) or [c in "1234" for c in oni_ms[14]] == [c in "1234" for c in oni_ms[12]]
+
+
+def test_bpm_octave_disambiguation_promotes_fast_tempo_and_keeps_slow_ballad():
+    """Verify _detect_precise_bpm_and_phase avoids half-time lock on 200 BPM tracks without doubling true 96 BPM tracks."""
+    import numpy as np
+    from yt_to_tja.analyzer import _detect_precise_bpm_and_phase
+
+    sr, hop = 22050, 256
+    frame_dur = hop / float(sr)
+    dur = 45.0
+    n_frames = int(dur / frame_dur)
+    times = np.arange(n_frames, dtype=np.float64) * frame_dur
+
+    def _make_pulse(beat_times: np.ndarray, weights: np.ndarray) -> np.ndarray:
+        env = np.zeros(n_frames, dtype=np.float64)
+        for t_b, w in zip(beat_times, weights):
+            idx = int(round(t_b / frame_dur))
+            if 0 <= idx < n_frames:
+                env[idx] += w
+        return env
+
+    # Case 1: 200 BPM rock/Vocaloid track (strong alternating kick/snare beats, weaker 8th offbeats)
+    bt_200 = np.arange(0.3, dur - 0.5, 60.0 / 200.0)
+    w_200 = np.where((np.arange(len(bt_200)) % 2) == 0, 1.0, 0.85)
+    off_200 = bt_200 + 0.5 * (60.0 / 200.0)
+    env_200 = _make_pulse(bt_200, w_200) + _make_pulse(off_200, np.full_like(off_200, 0.25))
+    bpm_fast, _ = _detect_precise_bpm_and_phase(env_200, sr, hop)
+    assert 198.0 <= bpm_fast <= 202.0, f"Expected ~200 BPM (not half-time 100), got {bpm_fast}"
+
+    # Case 2: Genuine 96 BPM ballad (quarter beats strong, 8th offbeats weak -> must NOT double to 192!)
+    bt_96 = np.arange(0.3, dur - 0.5, 60.0 / 96.0)
+    off_96 = bt_96 + 0.5 * (60.0 / 96.0)
+    env_96 = _make_pulse(bt_96, np.ones_like(bt_96)) + _make_pulse(off_96, np.full_like(off_96, 0.22))
+    bpm_slow, _ = _detect_precise_bpm_and_phase(env_96, sr, hop)
+    assert 94.0 <= bpm_slow <= 98.0, f"Expected ~96 BPM ballad (not doubled 192), got {bpm_slow}"
+
+
+def test_slow_intro_rejects_polyrhythmic_subharmonic_and_aligns_main_mod4_downbeat():
+    """Verify _detect_slow_intro_bpm_change rejects 2:3 aliases on constant-BPM tracks and aligns mod-4 downbeats."""
+    import numpy as np
+    from yt_to_tja.analyzer import _detect_slow_intro_bpm_change
+
+    sr, hop = 22050, 256
+    frame_dur = hop / float(sr)
+    dur = 60.0
+    n_frames = int(dur / frame_dur)
+    times = np.arange(n_frames, dtype=np.float64) * frame_dur
+
+    def _pulse(bt: np.ndarray, w: np.ndarray) -> np.ndarray:
+        env = np.zeros(n_frames, dtype=np.float64)
+        for t_b, val in zip(bt, w):
+            idx = int(round(t_b / frame_dur))
+            if 0 <= idx < n_frames:
+                env[idx] += val
+        return env
+
+    # Case 1: Constant 118 BPM track with soft intro and mild 3-beat accenting (2:3 alias = 78.67 BPM) -> MUST return None!
+    b118 = 60.0 / 118.0
+    bt_118 = np.arange(0.5, dur - 0.5, b118)
+    w_118 = np.where(bt_118 < 9.0, np.where((np.arange(len(bt_118)) % 3) == 0, 0.55, 0.35), 1.0)
+    env_118 = _pulse(bt_118, w_118)
+    perc_118 = np.where(times < 9.0, 0.12, 0.85)
+    rms_118 = np.where(times < 9.0, 0.32, 0.88)
+    res_alias = _detect_slow_intro_bpm_change(env_118, perc_118, rms_118, sr, hop, 118.0, 0.5 % b118, dur)
+    assert res_alias is None, f"2:3 subharmonic alias falsely triggered slow-intro: {res_alias}"
+
+    # Case 2: Genuine 80 -> 129 BPM slow intro with strong Beat-1 mod-4 bass/chroma downbeats
+    b80, b129 = 60.0 / 80.0, 60.0 / 129.0
+    t_main_true = 16.0
+    intro_bt = np.arange(1.0, 14.0, b80)
+    main_bt = np.arange(t_main_true, dur - 0.5, b129)
+    env_shift = _pulse(intro_bt, np.full_like(intro_bt, 0.55)) + _pulse(main_bt, np.ones_like(main_bt))
+    # Strong bass & chroma downbeat markers strictly on every 4th beat starting at t_main_true
+    # (offset by -ONSET_LATENCY_COMP_SEC because _detect_precise_bpm_and_phase shifts beats back by 35ms)
+    from scipy.ndimage import gaussian_filter1d
+    from yt_to_tja.analyzer import ONSET_LATENCY_COMP_SEC
+
+    db_bt = main_bt[::4] - ONSET_LATENCY_COMP_SEC
+    bass_d = gaussian_filter1d(_pulse(db_bt, np.ones_like(db_bt)), sigma=1.2)
+    chroma_d = gaussian_filter1d(_pulse(db_bt, np.ones_like(db_bt)), sigma=1.5)
+    perc_s = np.where(times < 14.5, 0.08, 0.90)
+    rms_s = np.where(times < 14.5, 0.30, 0.90)
+    res_shift = _detect_slow_intro_bpm_change(
+        env_shift, perc_s, rms_s, sr, hop, 129.0, t_main_true % b129, dur, bass_diff=bass_d, chroma_diff=chroma_d
+    )
+    assert res_shift is not None
+    ibpm, _, bpm_changes, mstarts, _ = res_shift
+    assert 76.0 <= ibpm <= 84.0
+    m_chg = next(iter(bpm_changes.keys()))
+    t_chg = mstarts[m_chg]
+    # t_chg must land on a true 4-beat downbeat (integer multiple of 4*b129 away from t_main_true)
+    bar_dur = 4.0 * b129
+    phase_err = abs(((t_chg - t_main_true + 0.5 * bar_dur) % bar_dur) - 0.5 * bar_dur)
+    assert phase_err < 0.08, f"Slow-intro transition t={t_chg:.3f}s missed mod-4 downbeat (err={phase_err:.3f}s)"
+
+
+def test_procedural_gogo_cap_trims_instead_of_dropping_chorus():
+    """Verify _detect_measure_energies_and_gogo skips instrumental intro riffs and trims (never drops) long choruses."""
+    from yt_to_tja.analyzer import _detect_measure_energies_and_gogo
+
+    nm = 46
+    subs = 16
+    steps = []
+    layers = []
+    for m in range(nm):
+        # Bars 8..11: loud instrumental intro riff (no vocals); bars 25..44: loud 20-bar vocal chorus
+        is_riff = 8 <= m <= 11
+        is_chorus = 25 <= m <= 44
+        rms_val = 0.95 if is_riff else (0.90 if is_chorus else 0.48)
+        onset_val = 0.85 if (is_riff or is_chorus) else 0.45
+        layer = "instrumental" if (is_riff or m < 4) else "vocals"
+        layers.append(layer)
+        for s in range(subs):
+            steps.append(
+                GridStepFeature(
+                    measure_index=m,
+                    step_index=s,
+                    time_sec=(m * subs + s) * 0.12,
+                    onset_strength=onset_val,
+                    is_onset_peak=(s % 4 == 0),
+                    rms=rms_val,
+                    spectral_centroid=1600.0,
+                    spectral_bandwidth=1200.0,
+                    high_low_ratio=0.5,
+                    kick_energy=0.8 if (is_riff or is_chorus) else 0.3,
+                    snare_energy=0.8 if (is_riff or is_chorus) else 0.3,
+                    active_layer=layer,
+                )
+            )
+
+    _, gogo_ranges = _detect_measure_energies_and_gogo(steps, nm, subs, measure_active_layers=layers)
+    total_bars = sum(e - s + 1 for s, e in gogo_ranges)
+    share = total_bars / float(nm)
+    assert 0.18 <= share <= 0.52, f"Expected healthy Go-Go share 18%-52%, got {share:.1%} ({gogo_ranges})"
+    # Must cover the vocal chorus (>=25), NOT just the instrumental intro riff!
+    assert any(e >= 30 for _, e in gogo_ranges), f"Expected vocal chorus Go-Go coverage, got {gogo_ranges}"
+
 
 
 

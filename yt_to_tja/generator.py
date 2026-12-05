@@ -62,7 +62,11 @@ from yt_to_tja.rhythm import (
     _format_triplet_measure,
     _reduce_oni_masks_hierarchically,
 )
-from yt_to_tja.scoring import _compute_dynamic_level, _compute_shinuchi_scoring
+from yt_to_tja.scoring import (
+    _compute_dynamic_level,
+    _compute_shinuchi_scoring,
+    enforce_monotonic_course_levels,
+)
 from yt_to_tja.validator import VALID_MEASURE_DIVISORS, VALID_NOTE_CHARS, validate_tja
 
 
@@ -249,6 +253,115 @@ def _assemble_course_from_masks(
             if chosen_gid is not None:
                 group_clone_counts[chosen_gid] = group_clone_counts.get(chosen_gid, 0) + 1
 
+    # 4b. Post-clone color hygiene: enforce Beat-1 Don anchor (>=76%) and cap cross-bar monochrome runs
+    if use_fun_sculpting and subdivisions == 16 and total_steps > 0:
+        same_cap = {"Easy": 14, "Normal": 12, "Hard": 10, "Oni": 9, "Edit": 9}.get(preset.name, 10)
+        # Find 16th-note clusters on the 16-step grid (consecutive hits with gap == 1)
+        hit_pos_16 = [i for i, ch in enumerate(grid) if ch in ("1", "2")]
+        cl16_by_idx: Dict[int, List[int]] = {}
+        if len(hit_pos_16) >= 2:
+            cur_cl = [hit_pos_16[0]]
+            for k_i in range(1, len(hit_pos_16)):
+                if hit_pos_16[k_i] - hit_pos_16[k_i - 1] == 1:
+                    cur_cl.append(hit_pos_16[k_i])
+                else:
+                    if len(cur_cl) >= 2:
+                        for ci in cur_cl:
+                            cl16_by_idx[ci] = list(cur_cl)
+                    cur_cl = [hit_pos_16[k_i]]
+            if len(cur_cl) >= 2:
+                for ci in cur_cl:
+                    cl16_by_idx[ci] = list(cur_cl)
+
+        # Beat-1 Don anchoring (>=76%)
+        b1_idxs = [m * subdivisions for m in range(num_measures) if m * subdivisions < total_steps and grid[m * subdivisions] in ("1", "2")]
+        if len(b1_idxs) >= 8:
+            b1_kas = [idx for idx in b1_idxs if grid[idx] == "2"]
+            if (1.0 - len(b1_kas) / float(len(b1_idxs))) < 0.76:
+                b1_kas.sort(key=lambda idx: raw_ka_scores[idx])
+                need_b1 = int(np.ceil(0.78 * len(b1_idxs))) - (len(b1_idxs) - len(b1_kas))
+                for idx in b1_kas[: max(0, need_b1)]:
+                    if preset.name == "Hard" and idx in cl16_by_idx:
+                        for ci in cl16_by_idx[idx]:
+                            grid[ci] = "1"
+                    else:
+                        grid[idx] = "1"
+
+        # Break cross-bar monochrome runs exceeding `same_cap` using bright 2-note sub-phrases (or full Hard clusters)
+        for _iter in range(4):
+            hit_pos_16 = [i for i, ch in enumerate(grid) if ch in ("1", "2")]
+            if len(hit_pos_16) <= same_cap:
+                break
+            fixed_any = False
+            r_start = 0
+            r_col = grid[hit_pos_16[0]]
+            runs_16: List[Tuple[int, int, str]] = []
+            for k_i in range(1, len(hit_pos_16)):
+                ip, ic = hit_pos_16[k_i - 1], hit_pos_16[k_i]
+                has_roll_gap = any(grid[q] in "56789" for q in range(ip + 1, ic))
+                if grid[ic] == r_col and (ic - ip) <= subdivisions and not has_roll_gap:
+                    continue
+                if (k_i - r_start) > same_cap:
+                    runs_16.append((r_start, k_i - 1, r_col))
+                r_start = k_i
+                r_col = grid[ic]
+            if (len(hit_pos_16) - r_start) > same_cap:
+                runs_16.append((r_start, len(hit_pos_16) - 1, r_col))
+            if not runs_16:
+                break
+            for rs, re_i, col_ch in runs_16:
+                opp_ch = "2" if col_ch == "1" else "1"
+                pos = rs
+                while (re_i - pos + 1) > same_cap:
+                    win_lo = pos + max(2, same_cap - 4)
+                    win_hi = min(re_i, pos + same_cap)
+                    best_span: Optional[List[int]] = None
+                    best_sc = -1e9
+                    for ci in range(win_lo, win_hi + 1):
+                        g_idx = hit_pos_16[ci]
+                        if preset.name == "Hard" and g_idx in cl16_by_idx:
+                            cl_s = cl16_by_idx[g_idx]
+                            if cl_s[0] == g_idx and (g_idx % subdivisions) != 0:
+                                sc = 1.8 + float(np.mean([raw_ka_scores[q] if opp_ch == "2" else -raw_ka_scores[q] for q in cl_s]))
+                                if sc > best_sc:
+                                    best_sc = sc
+                                    best_span = list(cl_s)
+                            continue
+                        if preset.name in ("Oni", "Edit") and g_idx in cl16_by_idx:
+                            cl_s = cl16_by_idx[g_idx]
+                            if cl_s[0] == g_idx and len(cl_s) <= 3:
+                                sc = 1.5 + float(np.mean([raw_ka_scores[q] if opp_ch == "2" else -raw_ka_scores[q] for q in cl_s]))
+                                if sc > best_sc:
+                                    best_sc = sc
+                                    best_span = list(cl_s)
+                            continue
+                        span = [g_idx]
+                        if ci + 1 <= re_i:
+                            g_nxt = hit_pos_16[ci + 1]
+                            if (g_nxt - g_idx) <= 4 and (g_nxt % subdivisions) != 0 and g_nxt not in cl16_by_idx:
+                                span.append(g_nxt)
+                        b1_pen = -3.0 if (g_idx % subdivisions) == 0 else 0.0
+                        timb = float(np.mean([raw_ka_scores[q] if opp_ch == "2" else -raw_ka_scores[q] for q in span]))
+                        sc = b1_pen + (0.6 if len(span) >= 2 else 0.0) + timb
+                        if sc > best_sc:
+                            best_sc = sc
+                            best_span = span
+                    if best_span is None:
+                        fb = hit_pos_16[win_hi]
+                        best_span = list(cl16_by_idx[fb]) if (preset.name == "Hard" and fb in cl16_by_idx) else [fb]
+                    for q in best_span:
+                        grid[q] = opp_ch
+                    fixed_any = True
+                    last_f = max(best_span)
+                    nxt_p = win_hi + 1
+                    for ka in range(pos, re_i + 1):
+                        if hit_pos_16[ka] > last_f:
+                            nxt_p = ka
+                            break
+                    pos = max(pos + 1, nxt_p)
+            if not fixed_any:
+                break
+
     # 5. Upgrade Big Notes ('3'/'4') with authentic Namco musical isolation & budget caps:
     #    - 2/3/4-note SAME-COLOR climax runs (BB, BBB, BBBB, KK, KKK, KKKK) on phrase turnarounds / pre-Go-Go
     #    - Syncopated 8th off-beat accents ONLY when followed by genuine >=1.0-beat breathing space (NEVER inside 10201020!)
@@ -299,21 +412,44 @@ def _assemble_course_from_masks(
                     return False
             return True
 
-        # 5a. Namco phrase-climax same-color 2/3/4-note Big Note runs (33, 333, 3333, 44, 444, 4444)
+        # 5a. Namco phrase-climax same-color 2-note Big Note accents (<=2/bar, <=4 per 4-bar window, budgeted)
+        big_counts_bar = [0] * num_measures
+        total_big_placed = 0
+
+        def _window_allows_bigs(m_idx: int, add_n: int) -> bool:
+            if big_counts_bar[m_idx] + add_n > 2:
+                return False
+            for w_s in range(max(0, m_idx - 3), min(num_measures - 3, m_idx + 1)):
+                w_sum = sum(big_counts_bar[w_s : w_s + 4])
+                if w_sum + add_n > 4:
+                    return False
+            return True
+
         if use_fun_sculpting and subdivisions == 16 and config.big_note_sensitivity >= 0.25:
             min_climax_e = 0.42 if preset.name in ("Normal", "Oni") else 0.55
+            climax_budget = max(2, max_big_budget - 2)
+            # Rank climax candidates so pre-Go-Go and Go-Go climax bars take priority over early verse turns
+            climax_bars_ranked: List[Tuple[int, int, float, int]] = []
             for m in range(num_measures):
-                m_start = m * subdivisions
-                m_slice = grid[m_start : m_start + subdivisions]
-                if any(c in "56789" for c in m_slice):
-                    continue
                 m_energy = analysis.measure_energies[m] if m < len(analysis.measure_energies) else 0.5
                 is_pre_gogo = (m + 1) in gogo_start_measures
                 is_gogo_climax = (m in gogo_measure_set and (m % 4 == 3 or m in gogo_end_measures))
                 is_phrase_turn = (m % 8 == 7) or (preset.name in ("Normal", "Oni") and m % 4 == 3 and m_energy >= 0.55)
-                if not (is_pre_gogo or is_gogo_climax or is_phrase_turn):
+                if not (is_pre_gogo or is_gogo_climax or is_phrase_turn) or m_energy < min_climax_e:
                     continue
-                if m_energy < min_climax_e:
+                climax_bars_ranked.append((1 if is_pre_gogo else 0, 1 if is_gogo_climax else 0, m_energy, m))
+            climax_bars_ranked.sort(reverse=True)
+
+            for _, _, _, m in climax_bars_ranked:
+                if total_big_placed + 2 > climax_budget:
+                    break
+                m_start = m * subdivisions
+                m_slice = grid[m_start : m_start + subdivisions]
+                if any(c in "56789" for c in m_slice):
+                    continue
+                is_pre_gogo = (m + 1) in gogo_start_measures
+                is_gogo_climax = (m in gogo_measure_set and (m % 4 == 3 or m in gogo_end_measures))
+                if not _window_allows_bigs(m, 2):
                     continue
 
                 q_isolated: List[int] = []
@@ -322,16 +458,14 @@ def _assemble_course_from_masks(
                     if grid[idx] in ("1", "2") and _has_big_clearance(idx, require_full_beat_after=True):
                         q_isolated.append(idx)
 
-                first_three_q = [idx for idx in q_isolated if steps[idx].step_index in (0, 4, 8)]
                 second_half_q = [idx for idx in q_isolated if steps[idx].step_index in (8, 12)]
                 first_half_q = [idx for idx in q_isolated if steps[idx].step_index in (0, 4)]
+                half_bar_q = [idx for idx in q_isolated if steps[idx].step_index in (0, 8)]
                 has_8th_h1 = any(grid[m_start + s] in ("1", "2") for s in (2, 6))
                 has_8th_h2 = any(grid[m_start + s] in ("1", "2") for s in (10, 14))
                 upgrade_targets: List[int] = []
-                if len(q_isolated) == 4 and not has_8th_h1 and not has_8th_h2:
-                    upgrade_targets = q_isolated
-                elif len(first_three_q) == 3 and not has_8th_h1 and grid[m_start + 10] == "0":
-                    upgrade_targets = first_three_q
+                if len(half_bar_q) == 2 and not has_8th_h1 and not has_8th_h2:
+                    upgrade_targets = half_bar_q
                 elif len(second_half_q) == 2 and not has_8th_h2:
                     upgrade_targets = second_half_q
                 elif len(first_half_q) == 2 and not has_8th_h1 and (is_pre_gogo or is_gogo_climax):
@@ -343,6 +477,8 @@ def _assemble_course_from_masks(
                     for idx in upgrade_targets:
                         grid[idx] = big_ch
                         big_landmarks_out.add(idx)
+                    big_counts_bar[m] += len(upgrade_targets)
+                    total_big_placed += len(upgrade_targets)
                     climax_big_measures.add(m)
 
         # 5b. Budgeted, musically-anchored single Big Notes (ranked by impact + phrase importance!)
@@ -399,23 +535,95 @@ def _assemble_course_from_masks(
                     prio -= 0.15
                 candidates_5b.append((prio, idx))
 
-        # Select highest-priority Big Notes respecting 16-step (1-bar) cooldown and empirical budget cap
+        # Select highest-priority Big Notes respecting 16-step (1-bar) cooldown, <=2/bar, <=4/4-bars, and budget cap
         candidates_5b.sort(reverse=True)
         chosen_bigs = set(existing_bigs)
         single_added = 0
-        # Reserve room for top standalone accents even if climax runs used part of max_big_budget
-        single_budget = max(2, max_big_budget - len(existing_bigs))
+        single_budget = max(0, max_big_budget - len(existing_bigs))
         cooldown_steps = 16 if preset.name in ("Hard", "Oni", "Edit") else 12
         for prio, idx in candidates_5b:
             is_entry = steps[idx].measure_index in gogo_start_measures and steps[idx].step_index == 0
             if single_added >= single_budget and not is_entry:
                 break
+            m_i = steps[idx].measure_index
+            if not _window_allows_bigs(m_i, 1):
+                continue
             if any(abs(idx - eb) < cooldown_steps for eb in chosen_bigs):
                 continue
             grid[idx] = "3" if grid[idx] == "1" else "4"
             chosen_bigs.add(idx)
             big_landmarks_out.add(idx)
+            big_counts_bar[m_i] += 1
             single_added += 1
+
+    # 5c. Post-Big-Note final color-flow safety sweep (guarantees <= same_cap monochrome & <= alt_cap ping-pong
+    #     even after Pass 5a climax color unification, preserving Big-Note size '3'/'4' and Hard single-color 16ths!)
+    if use_fun_sculpting and subdivisions == 16 and total_steps > 0:
+        same_cap_fin = {"Easy": 14, "Normal": 12, "Hard": 10, "Oni": 9, "Edit": 9}.get(preset.name, 10)
+        alt_cap_fin = {"Easy": 5, "Normal": 5, "Hard": 6, "Oni": 7, "Edit": 9}.get(preset.name, 7)
+
+        def _col16(ch: str) -> str:
+            return "D" if ch in ("1", "3") else "K"
+
+        def _set_col16(idx_s: int, target_col: str) -> None:
+            cur_c = grid[idx_s]
+            if cur_c in ("3", "4"):
+                grid[idx_s] = "3" if target_col == "D" else "4"
+            elif cur_c in ("1", "2"):
+                grid[idx_s] = "1" if target_col == "D" else "2"
+
+        hit_all_16 = [i for i, ch in enumerate(grid) if ch in ("1", "2", "3", "4")]
+        cl16_fin: Dict[int, List[int]] = {}
+        if len(hit_all_16) >= 2:
+            c_run = [hit_all_16[0]]
+            for k_i in range(1, len(hit_all_16)):
+                if hit_all_16[k_i] - hit_all_16[k_i - 1] == 1:
+                    c_run.append(hit_all_16[k_i])
+                else:
+                    if len(c_run) >= 2:
+                        for ci in c_run:
+                            cl16_fin[ci] = list(c_run)
+                    c_run = [hit_all_16[k_i]]
+            if len(c_run) >= 2:
+                for ci in c_run:
+                    cl16_fin[ci] = list(c_run)
+
+        # Pass 1: cap alternating D-K-D-K chains (dt <= 4 steps = 1.0 beat)
+        cur_alt_f = 1
+        for k_i in range(1, len(hit_all_16)):
+            ip, ic = hit_all_16[k_i - 1], hit_all_16[k_i]
+            cp, cc = _col16(grid[ip]), _col16(grid[ic])
+            if cc != cp and (ic - ip) <= 4:
+                cur_alt_f += 1
+                if cur_alt_f > alt_cap_fin:
+                    if preset.name == "Hard" and ic in cl16_fin:
+                        for ci in cl16_fin[ic]:
+                            _set_col16(ci, cp)
+                    else:
+                        _set_col16(ic, cp)
+                    cur_alt_f = 1
+            else:
+                cur_alt_f = 1
+
+        # Pass 2: cap monochrome runs (dt <= 16 steps = 4.0 beats, matching evaluator)
+        cur_same_f = 1
+        for k_i in range(1, len(hit_all_16)):
+            ip, ic = hit_all_16[k_i - 1], hit_all_16[k_i]
+            cp, cc = _col16(grid[ip]), _col16(grid[ic])
+            if cc == cp and (ic - ip) <= 16:
+                cur_same_f += 1
+                if cur_same_f > same_cap_fin:
+                    opp_c = "K" if cp == "D" else "D"
+                    # Prefer flipping a non-Beat-1 hit; flip whole cluster on Hard
+                    target_idx = ic if (ic % subdivisions) != 0 else ip
+                    if preset.name == "Hard" and target_idx in cl16_fin:
+                        for ci in cl16_fin[target_idx]:
+                            _set_col16(ci, opp_c)
+                    else:
+                        _set_col16(target_idx, opp_c)
+                    cur_same_f = 1
+            else:
+                cur_same_f = 1
 
     # 6. Slice grid into 16th-note (or detected 12-step / 48-step hybrid triplet!) measures ending with ','
     has_triplets = len(analysis.measure_is_triplet) == num_measures and bool(analysis.triplet_steps)
@@ -521,6 +729,59 @@ def _assemble_course_from_masks(
                     final_body[pos] = big_ch
                     raw_measures[last_nonempty] = "".join(final_body) + ","
                 break
+
+    # 6c. Final local Big-Note window cap (<=2/bar, <=4 per 4-bar window) & hard budget safety (preserving finale)
+    if config.big_note_sensitivity > 0.01 and raw_measures:
+        n_rm = len(raw_measures)
+        # Identify finale Big Note coordinate (last_nonempty, last_hit_pos) so it is never downgraded
+        finale_coord: Optional[Tuple[int, int]] = None
+        if last_nonempty >= 0:
+            fb = raw_measures[last_nonempty][:-1]
+            for fp in range(len(fb) - 1, -1, -1):
+                if fb[fp] in ("3", "4"):
+                    finale_coord = (last_nonempty, fp)
+                    break
+
+        def _bar_big_positions(m_i: int) -> List[int]:
+            b = raw_measures[m_i][:-1]
+            return [p for p, ch in enumerate(b) if ch in ("3", "4")]
+
+        def _downgrade_big(m_i: int, p: int) -> None:
+            b = list(raw_measures[m_i][:-1])
+            b[p] = "1" if b[p] == "3" else "2"
+            raw_measures[m_i] = "".join(b) + ","
+
+        # Cap per bar <= 2
+        for m_i in range(n_rm):
+            bpos = _bar_big_positions(m_i)
+            if len(bpos) > 2:
+                removable_p = [p for p in bpos if (m_i, p) != finale_coord]
+                # Keep Beat-1 (pos 0) first
+                removable_p.sort(key=lambda p: (1 if p == 0 else 0, -p))
+                for p in removable_p[: len(bpos) - 2]:
+                    _downgrade_big(m_i, p)
+
+        # Cap sliding 4-bar window <= 4
+        for w_s in range(max(1, n_rm - 3)):
+            w_end = min(n_rm, w_s + 4)
+            coords = [(m_i, p) for m_i in range(w_s, w_end) for p in _bar_big_positions(m_i)]
+            if len(coords) > 4:
+                rem_c = [c for c in coords if c != finale_coord]
+                rem_c.sort(key=lambda c: (1 if c[1] == 0 else 0, c[0], c[1]))
+                for m_i, p in rem_c[: len(coords) - 4]:
+                    _downgrade_big(m_i, p)
+
+        # Global budget cap aligned with rubric caps
+        hard_caps = {"Easy": 0.20, "Normal": 0.145, "Hard": 0.10, "Oni": 0.08, "Edit": 0.06}
+        tot_h_rm = sum(sum(1 for ch in ln[:-1] if ch in ("1", "2", "3", "4")) for ln in raw_measures)
+        if tot_h_rm >= 60:
+            max_b_allowed = max(1, int(hard_caps.get(preset.name, 0.10) * tot_h_rm))
+            all_coords = [(m_i, p) for m_i in range(n_rm) for p in _bar_big_positions(m_i)]
+            if len(all_coords) > max_b_allowed:
+                rem_c = [c for c in all_coords if c != finale_coord]
+                rem_c.sort(key=lambda c: (1 if c[1] == 0 else 0, c[0], c[1]))
+                for m_i, p in rem_c[: len(all_coords) - max_b_allowed]:
+                    _downgrade_big(m_i, p)
 
     total_balloons_in_chart = sum(line.count("7") + line.count("9") for line in raw_measures)
     final_balloons = balloon_counts[:total_balloons_in_chart]
@@ -835,10 +1096,14 @@ def generate_tja(
         )
         assembled_by_course[diff_name] = (chart_lines, stats, final_balloons)
 
+    raw_levels = {d: assembled_by_course[d][1].level for d in ordered_difficulties}
+    adj_levels = enforce_monotonic_course_levels(raw_levels, config.level_overrides)
+
     all_stats: List[CourseStats] = []
     for idx, diff_name in enumerate(ordered_difficulties):
         preset = DEFAULT_DIFFICULTY_PRESETS[diff_name]
         chart_lines, stats, final_balloons = assembled_by_course[diff_name]
+        stats.level = adj_levels[diff_name]
         all_stats.append(stats)
 
         score_init, shinuchi_init, score_diff = _compute_shinuchi_scoring(

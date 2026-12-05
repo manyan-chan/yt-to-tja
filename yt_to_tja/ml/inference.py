@@ -23,7 +23,9 @@ from yt_to_tja.generator import (
     _compute_balloon_hits,
     _compute_dynamic_level,
     _compute_shinuchi_scoring,
+    _dominant_bpm,
 )
+from yt_to_tja.scoring import enforce_monotonic_course_levels
 from yt_to_tja.ml import (
     COURSE_TO_ID,
     GENRE_TO_ID,
@@ -46,6 +48,7 @@ from yt_to_tja.ml.polish import (
     _find_16th_clusters,
     _is_hit,
     _polish_ml_course_tokens,
+    _reconcile_ml_course_suite,
     _with_color,
 )
 from yt_to_tja.ml.tja_parser import compress_measure_tokens
@@ -226,6 +229,7 @@ def assemble_tja_from_tokens(
     tick_times: Optional[np.ndarray] = None,
     bpm_changes: Optional[Dict[int, float]] = None,
     ticks_per_meas: int = 48,
+    dominant_bpm: Optional[float] = None,
 ) -> Tuple[str, List[CourseStats]]:
     """Serialize per-course token arrays into a complete, strictly valid multi-difficulty .tja string."""
     title_clean = sanitize_tja_header_value(title) or "Untitled Song"
@@ -248,7 +252,12 @@ def assemble_tja_from_tokens(
 
     all_stats: List[CourseStats] = []
     sec_per_tick = (60.0 / max(40.0, float(bpm))) / float(TICKS_PER_BEAT)
+    level_bpm = float(dominant_bpm) if (dominant_bpm is not None and dominant_bpm > 0) else float(bpm)
     B = len(ordered_difficulties)
+
+    # Pre-build per-course data so we can enforce strictly monotonic Easy < Normal < Hard < Oni LEVEL ratings
+    prepared: List[Tuple[str, object, List[str], List[int], CourseStats, Tuple[int, int, int]]] = []
+    raw_levels: Dict[str, int] = {}
 
     for b_idx, diff_name in enumerate(ordered_difficulties):
         preset = DEFAULT_DIFFICULTY_PRESETS[diff_name]
@@ -349,11 +358,12 @@ def assemble_tja_from_tokens(
 
         final_level = _compute_dynamic_level(
             raw_measures=measure_bodies,
-            bpm=bpm,
+            bpm=level_bpm,
             duration_sec=duration_sec,
             preset=preset,
             level_override=config.level_overrides.get(diff_name),
         )
+        raw_levels[diff_name] = final_level
 
         stats = CourseStats(
             course=diff_name,
@@ -370,13 +380,19 @@ def assemble_tja_from_tokens(
             don_ka_ratio=don_ka_ratio,
             pattern_clusters=clusters,
         )
-        all_stats.append(stats)
-
-        score_init, shinuchi_init, score_diff = _compute_shinuchi_scoring(
+        scoring_tuple = _compute_shinuchi_scoring(
             total_notes=total_notes,
             balloon_hits=sum(balloons),
             preset=preset,
         )
+        prepared.append((diff_name, preset, chart_lines, balloons, stats, scoring_tuple))
+
+    adj_levels = enforce_monotonic_course_levels(raw_levels, config.level_overrides)
+    for b_idx, (diff_name, preset, chart_lines, balloons, stats, scoring_tuple) in enumerate(prepared):
+        final_level = adj_levels[diff_name]
+        stats.level = final_level
+        all_stats.append(stats)
+        score_init, shinuchi_init, score_diff = scoring_tuple
         balloon_str = ",".join(str(b) for b in balloons)
         lines.extend(
             [
@@ -512,6 +528,8 @@ def generate_tja_ml(
         gogo_ranges = []
 
     # Batch all requested difficulties together in a single KV-cached pass!
+    # Use dominant (modal) BPM so slow ballad intros with #BPMCHANGE don't under-condition the main song.
+    dom_bpm = _dominant_bpm(analysis)
     B = len(ordered_difficulties)
     course_ids = torch.tensor([COURSE_TO_ID[d] for d in ordered_difficulties], device=device, dtype=torch.long)
     levels = torch.tensor(
@@ -521,7 +539,7 @@ def generate_tja_ml(
                     d,
                     _infer_ml_conditioning_level(
                         d,
-                        bpm=analysis.bpm,
+                        bpm=dom_bpm,
                         audio_feats_np=audio_feats_np,
                         genre=config.genre,
                         sensitivity=config.sensitivity,
@@ -580,6 +598,16 @@ def generate_tja_ml(
             ticks_per_meas=ticks_per_meas,
         )
 
+    polished_map = _reconcile_ml_course_suite(
+        polished_map=polished_map,
+        ordered_difficulties=ordered_difficulties,
+        num_measures=num_measures,
+        audio_feats_np=audio_feats_np,
+        gogo_ranges=gogo_ranges,
+        config=config,
+        ticks_per_meas=ticks_per_meas,
+    )
+
     return assemble_tja_from_tokens(
         course_tokens=polished_map,
         ordered_difficulties=ordered_difficulties,
@@ -596,4 +624,5 @@ def generate_tja_ml(
         tick_times=tick_times,
         bpm_changes=analysis.measure_bpm_changes,
         ticks_per_meas=ticks_per_meas,
+        dominant_bpm=dom_bpm,
     )

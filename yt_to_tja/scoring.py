@@ -131,3 +131,45 @@ def _compute_dynamic_level(
     lo_lv, hi_lv, offset = bands.get(preset.name, (1, 10, 1.55))
     computed = int(round(raw_score + offset))
     return int(np.clip(computed, lo_lv, hi_lv))
+
+
+def enforce_monotonic_course_levels(
+    levels: dict[str, int],
+    level_overrides: Optional[dict[str, int]] = None,
+) -> dict[str, int]:
+    """Ensure Easy < Normal < Hard < Oni (and Edit >= Oni) star ratings are strictly distinct.
+
+    Respects explicit user `level_overrides` and keeps each difficulty within its official Namco band.
+    """
+    overrides = level_overrides or {}
+    bounds = {
+        "Easy": (1, 5),
+        "Normal": (2, 7),
+        "Hard": (4, 8),
+        "Oni": (6, 10),
+        "Edit": (8, 10),
+    }
+    order = [d for d in ("Easy", "Normal", "Hard", "Oni", "Edit") if d in levels]
+    out = dict(levels)
+
+    # Forward pass: bump higher course if colliding with lower course (unless overridden)
+    for i in range(1, len(order)):
+        prev_d, cur_d = order[i - 1], order[i]
+        min_gap = 0 if cur_d == "Edit" else 1
+        if out[cur_d] < out[prev_d] + min_gap:
+            lo_c, hi_c = bounds.get(cur_d, (1, 10))
+            lo_p, hi_p = bounds.get(prev_d, (1, 10))
+            if cur_d not in overrides and out[prev_d] + min_gap <= hi_c:
+                out[cur_d] = out[prev_d] + min_gap
+            elif prev_d not in overrides and out[cur_d] - min_gap >= lo_p:
+                out[prev_d] = out[cur_d] - min_gap
+
+    # Backward pass: if a downward pull caused an earlier collision, pull lower courses down safely
+    for i in range(len(order) - 2, -1, -1):
+        cur_d, nxt_d = order[i], order[i + 1]
+        min_gap = 0 if nxt_d == "Edit" else 1
+        if out[cur_d] > out[nxt_d] - min_gap and cur_d not in overrides:
+            lo_c, _ = bounds.get(cur_d, (1, 10))
+            out[cur_d] = max(lo_c, out[nxt_d] - min_gap)
+
+    return out

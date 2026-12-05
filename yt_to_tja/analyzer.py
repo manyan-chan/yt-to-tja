@@ -152,13 +152,38 @@ def _detect_precise_bpm_and_phase(
 
         alt_pen = 1.0 if alt >= 0.78 else (0.80 + 0.20 * (alt / 0.78))
         half_ratio = hm / (bm + 1e-9)
-        half_pen = 0.88 if (cand < 110.0 and half_ratio > 0.82) else 1.0
+        if cand < 115.0 and half_ratio > 0.68:
+            # Smooth half-time penalty: at a half-time alias, half-beats carry real beats (hm/bm ~ 0.78..0.98)
+            excess = min(1.0, (half_ratio - 0.68) / 0.24)
+            half_pen = 1.0 - 0.16 * excess
+        else:
+            half_pen = 1.0
 
         adj = sc * prior * alt_pen * half_pen
         scored.append((adj, sc, cand, phi))
 
     scored.sort(key=lambda item: item[0], reverse=True)
     _, best_raw_sc, best_bpm, _ = scored[0]
+
+    # Explicit 2x octave disambiguation: if a low-BPM winner (<115) has strong half-beats while its 2x octave
+    # exhibits strong, balanced beats and much sharper beat-vs-offbeat contrast, promote to the true double tempo.
+    if best_bpm < 115.0 and best_bpm * 2.0 <= 225.0:
+        _, _, bm_1x, hm_1x, _ = _vectorized_bpm_phase_score(
+            env_smooth, frame_times, total_dur, best_bpm, num_phases=128
+        )
+        sc_2x, _, bm_2x, hm_2x, alt_2x = _vectorized_bpm_phase_score(
+            env_smooth, frame_times, total_dur, best_bpm * 2.0, num_phases=128
+        )
+        hr_1x = hm_1x / (bm_1x + 1e-9)
+        hr_2x = hm_2x / (bm_2x + 1e-9)
+        if (
+            hr_1x >= 0.72
+            and bm_2x >= 0.80 * bm_1x
+            and alt_2x >= 0.72
+            and hr_2x <= hr_1x - 0.18
+        ):
+            best_bpm = best_bpm * 2.0
+            best_raw_sc = sc_2x
 
     best_frac_bpm = best_bpm
     best_frac_sc = best_raw_sc * 1.08
@@ -273,6 +298,8 @@ def _detect_slow_intro_bpm_change(
     global_bpm: float,
     global_phi: float,
     duration_sec: float,
+    bass_diff: Optional[np.ndarray] = None,
+    chroma_diff: Optional[np.ndarray] = None,
 ) -> Optional[Tuple[float, float, Dict[int, float], List[float], int]]:
     """Detect a genuine structural slow ballad/free-time intro before the main tempo kicks in
     (e.g., A Cruel Angel's Thesis 80 -> 128 BPM).
@@ -337,12 +364,18 @@ def _detect_slow_intro_bpm_change(
     if hi_ibpm <= lo_ibpm + 2:
         return None
 
-    # Baseline alignment score of the intro under constant bpm_main
+    # Baseline alignment score of the intro under constant bpm_main vs main-section alignment score
     main_intro_score, _, _, _, _ = _vectorized_bpm_phase_score(
         intro_smooth, intro_times, intro_dur, bpm_main, num_phases=120
     )
     if main_intro_score <= 1e-6:
         return None
+    main_norm = main_env / (float(np.max(main_env)) + 1e-9)
+    main_smooth = gaussian_filter1d(main_norm, sigma=0.85)
+    main_times = np.arange(len(main_smooth), dtype=np.float64) * frame_dur
+    main_section_score, _, _, _, _ = _vectorized_bpm_phase_score(
+        main_smooth, main_times, len(main_smooth) * frame_dur, bpm_main, num_phases=96
+    )
 
     best_ibpm = 0.0
     best_iscore = -1.0
@@ -370,13 +403,47 @@ def _detect_slow_intro_bpm_change(
                 fine_best_bpm = round(float(cand_b), 2)
                 best_iphi = ph
 
-    # Require decisive >= 20% alignment superiority over bpm_main AND non-harmonic ratio
+    # Require decisive alignment superiority over bpm_main, non-harmonic ratio, AND genuine mismatch
+    # between the intro and bpm_main (rejects soft constant-BPM intros & 2:3 / 3:4 polyrhythmic aliases!)
     ratio = fine_best_bpm / bpm_main
     if not (0.56 <= ratio <= 0.84) or best_iscore < main_intro_score * 1.20:
         return None
+    if main_section_score > 1e-6 and main_intro_score >= 0.72 * main_section_score and best_iscore < main_intro_score * 1.45:
+        return None
+    is_polyrhythmic_alias = (abs(ratio - (2.0 / 3.0)) <= 0.025) or (abs(ratio - 0.75) <= 0.025)
+    if is_polyrhythmic_alias and (
+        best_iscore < main_intro_score * 1.55
+        or (main_section_score > 1e-6 and main_intro_score >= 0.65 * main_section_score)
+    ):
+        return None
 
-    # Snap main-section entry to the closest true main-BPM beat at/after t_drop
+    # Snap main-section entry to the closest true main-BPM Beat-1 downbeat near t_drop!
     k_drop = int(round((t_drop - phi_main_global) / beat_main))
+    if bass_diff is not None and chroma_diff is not None and len(bass_diff) >= n_frames and len(chroma_diff) >= n_frames:
+        all_frame_times = np.arange(n_frames, dtype=np.float64) * frame_dur
+        env_all_smooth = gaussian_filter1d(tempo_env / (float(np.max(tempo_env)) + 1e-9), sigma=0.85)
+        main_beat_ks = np.arange(max(0, k_drop), int((duration_sec - phi_main_global) / beat_main))
+        if len(main_beat_ks) >= 16:
+            main_bt = phi_main_global + main_beat_ks.astype(np.float64) * beat_main
+            b_onset = np.interp(main_bt, all_frame_times, env_all_smooth)
+            b_bass = np.interp(main_bt, all_frame_times, bass_diff[:n_frames])
+            b_chroma = np.interp(main_bt, all_frame_times, chroma_diff[:n_frames])
+            comb = 0.45 * b_bass + 0.35 * b_chroma + 0.20 * b_onset
+            mod4_scores = [
+                float(np.mean(comb[(main_beat_ks % 4) == m4])) if np.any((main_beat_ks % 4) == m4) else 0.0
+                for m4 in range(4)
+            ]
+            best_m4 = int(np.argmax(mod4_scores))
+            max_s, min_s = max(mod4_scores), min(mod4_scores)
+            if max_s > 1e-9 and (max_s - min_s) / max_s >= 0.08:
+                cur_m4 = k_drop % 4
+                if cur_m4 != best_m4:
+                    diff_fwd = (best_m4 - cur_m4) % 4
+                    diff_bwd = diff_fwd - 4  # -1, -2, or -3 beats
+                    # Pick the closest true downbeat to t_drop (slight preference for forward <=2 beats so drums have started)
+                    shift_k = diff_fwd if diff_fwd <= 2 else diff_bwd
+                    if k_drop + shift_k >= 2:
+                        k_drop += shift_k
     t_main_start = phi_main_global + k_drop * beat_main
     if t_main_start < 4.0:
         return None
@@ -607,10 +674,10 @@ def _detect_measure_energies_and_gogo(
         while end > start and norm_energies[end] < 0.35:
             end -= 1
 
-        # Avoid starting Go-Go Time during the opening intro riff on full-length songs (>= 64 bars):
+        # Avoid starting Go-Go Time during a purely instrumental opening riff on vocal songs (>= 32 bars):
         # if Demucs detected vocals in the song and this early block (start < 16) is purely instrumental, skip it!
         has_vocals_in_song = bool(measure_active_layers and ("vocals" in measure_active_layers))
-        if has_vocals_in_song and num_measures >= 64 and start < 16:
+        if has_vocals_in_song and num_measures >= 32 and start < 16:
             seg_layers = measure_active_layers[start : end + 1] if measure_active_layers else []
             if seg_layers and seg_layers.count("vocals") < len(seg_layers) * 0.4:
                 continue
@@ -655,18 +722,66 @@ def _detect_measure_energies_and_gogo(
         if best_span is not None and best_val >= 0.48:
             cleaned = sorted([cleaned[0], best_span], key=lambda r: r[0])
 
-    # Cap total Go-Go coverage at ~45% so Verse-vs-Chorus dynamics stay thrilling
+    # Cap total Go-Go coverage at ~45% so Verse-vs-Chorus dynamics stay thrilling.
+    # Trim oversized spans to their highest-energy core instead of dropping an entire chorus!
+    has_vocals_in_song = bool(measure_active_layers and ("vocals" in measure_active_layers))
+
+    def _span_priority(r: Tuple[int, int]) -> float:
+        s_r, e_r = r
+        base_sc = float(np.mean(norm_chorus[s_r : e_r + 1]))
+        if has_vocals_in_song and measure_active_layers:
+            seg_l = measure_active_layers[s_r : e_r + 1]
+            vox_frac = seg_l.count("vocals") / float(max(1, len(seg_l)))
+            base_sc += 0.12 * vox_frac
+        # Mildly favor fuller chorus blocks (>=8 bars) over tiny 4-bar blips
+        if (e_r - s_r + 1) >= 8:
+            base_sc += 0.05
+        return base_sc
+
+    max_gogo_bars = max(min_gogo_len, int(num_measures * 0.45))
     total_gogo = sum(e - s + 1 for s, e in cleaned)
-    if total_gogo > int(num_measures * 0.48) and len(cleaned) > 1:
-        cleaned.sort(key=lambda r: float(np.mean(norm_chorus[r[0] : r[1] + 1])), reverse=True)
+    if total_gogo > int(num_measures * 0.48) and cleaned:
+        ranked = sorted(cleaned, key=_span_priority, reverse=True)
         selected: List[Tuple[int, int]] = []
         acc = 0
-        for r in cleaned:
-            length = r[1] - r[0] + 1
-            if acc + length <= int(num_measures * 0.45) or not selected:
-                selected.append(r)
+        for s_r, e_r in ranked:
+            length = e_r - s_r + 1
+            if acc + length <= max_gogo_bars:
+                selected.append((s_r, e_r))
                 acc += length
+            else:
+                rem = max_gogo_bars - acc
+                if rem >= min_gogo_len:
+                    # Pick the strongest contiguous `rem`-bar core inside [s_r, e_r]
+                    best_sub_s = s_r
+                    best_sub_val = -1.0
+                    for sub_s in range(s_r, e_r - rem + 2):
+                        sub_val = float(np.mean(norm_chorus[sub_s : sub_s + rem]))
+                        if sub_val > best_sub_val:
+                            best_sub_val = sub_val
+                            best_sub_s = sub_s
+                    selected.append((best_sub_s, best_sub_s + rem - 1))
+                    acc += rem
+                    break
         cleaned = sorted(selected, key=lambda r: r[0])
+
+    # Ensure full-length songs (>= 24 bars) don't collapse to a tiny <18% Go-Go sliver
+    min_target_bars = max(min_gogo_len, int(math.ceil(num_measures * 0.22)))
+    total_gogo = sum(e - s + 1 for s, e in cleaned)
+    if num_measures >= 24 and total_gogo < int(num_measures * 0.19):
+        span_len = min(max_gogo_bars, max(8, min_target_bars))
+        best_s = -1
+        best_v = -1.0
+        for cand_s in range(4, max(5, num_measures - span_len + 1)):
+            cand_e = cand_s + span_len - 1
+            if float(np.mean(norm_energies[cand_s : cand_e + 1])) < 0.42:
+                continue
+            val = _span_priority((cand_s, cand_e))
+            if val > best_v:
+                best_v = val
+                best_s = cand_s
+        if best_s >= 0:
+            cleaned = [(best_s, best_s + span_len - 1)]
 
     return measure_energies, cleaned
 
@@ -1199,7 +1314,16 @@ def analyze_audio(
     slow_intro = None
     if config.bpm_override is None:
         slow_intro = _detect_slow_intro_bpm_change(
-            tempo_env, perc_norm, rms, sr, HOP_LENGTH, bpm, beat_phi, duration_sec
+            tempo_env,
+            perc_norm,
+            rms,
+            sr,
+            HOP_LENGTH,
+            bpm,
+            beat_phi,
+            duration_sec,
+            bass_diff=bass_diff,
+            chroma_diff=chroma_diff,
         )
 
     if slow_intro is not None:

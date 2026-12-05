@@ -494,7 +494,7 @@ class TaikoChartTransformer(nn.Module):
         min_roll_spacing = (192, 192, 240, 240, 240)  # >= 4-5 measures between consecutive rolls/balloons
         max_roll_lens = (48, 48, 48, 48, 48)        # Cap single roll at 1 full bar (4 beats)
         max_bar_repeats = (3, 2, 2, 2, 2)
-        gogo_density_boosts = (0.15, 0.22, 0.55, 0.42, 0.45)
+        gogo_density_boosts = (0.18, 0.28, 0.42, 0.24, 0.30)
 
         def _bars_similar(b1: List[int], b2: List[int]) -> bool:
             if b1 == b2:

@@ -703,5 +703,159 @@ def test_polish_and_evaluator_local_big_note_cap_intro_blips_and_finale_clearanc
     assert compress_measure_tokens(oni_pol[fin_base : fin_base + 48]) == "1220400000000000"
 
 
+def test_polish_oni_even_16ths_same_color_chunking_8th_groove_and_beat4_bias():
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+
+    nm = 32
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, 144:192] = 0.4
+    feats[:, -4] = 0.6
+    feats[:, -3] = 0.5
+    feats[:, -1] = 0.55
+    cfg = ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.0)
+
+    # Craft Oni sequence with:
+    # - Lots of even-length DKDK 4-note and 2-note 16th clusters (low odd_ratio, low trans16_same_color)
+    # - Jittery alternating 8th-note groove (>85% 8th switch rate)
+    # - Starved Beat-4 Ka (0%) with elevated Beat-2 Ka (~40%)
+    oni_raw = np.zeros(T, dtype=np.int64)
+    for m in range(nm):
+        base = m * 48
+        if m % 2 == 0:
+            # 4-note alternating DKDK 16th cluster on Beat 1 + alternating 8ths on beats 2-4
+            oni_raw[base + 0] = TOK_DON
+            oni_raw[base + 3] = TOK_KA
+            oni_raw[base + 6] = TOK_DON
+            oni_raw[base + 9] = TOK_KA
+            oni_raw[base + 18] = TOK_DON
+            oni_raw[base + 24] = TOK_KA
+            oni_raw[base + 30] = TOK_DON
+            oni_raw[base + 36] = TOK_DON
+        else:
+            # Jittery alternating 8th groove with Beat-2 Ka and Beat-4 Don
+            oni_raw[base + 0] = TOK_DON
+            oni_raw[base + 6] = TOK_KA
+            oni_raw[base + 12] = TOK_KA
+            oni_raw[base + 18] = TOK_DON
+            oni_raw[base + 24] = TOK_KA
+            oni_raw[base + 30] = TOK_DON
+            oni_raw[base + 36] = TOK_DON
+            oni_raw[base + 42] = TOK_KA
+
+    pol = _polish_ml_course_tokens(oni_raw, "Oni", nm, feats, [(16, 25)], cfg)
+    lines = [
+        "TITLE:Oni Ergonomics Regression",
+        "SUBTITLE:--Test",
+        "BPM:140.00",
+        "WAVE:audio.ogg",
+        "OFFSET:0.000",
+        "DEMOSTART:0.00",
+        "GENRE:Anime",
+        "SCOREMODE:2",
+        "",
+        "COURSE:Oni",
+        "LEVEL:8",
+        "BALLOON:",
+        "SCOREINIT:400,1200",
+        "SCOREDIFF:100",
+        "",
+        "#START",
+    ]
+    for m in range(nm):
+        lines.append(compress_measure_tokens(pol[m * 48 : (m + 1) * 48]) + ",")
+    lines.append("#END")
+    tja = "\n".join(lines) + "\n"
+
+    assert validate_tja(tja) == []
+    rep = evaluate_tja_namco_quality(tja)
+    m_oni = rep.courses["Oni"]
+    assert m_oni.cluster16_odd_ratio >= 0.70, f"odd ratio {m_oni.cluster16_odd_ratio:.2%}"
+    assert 0.45 <= m_oni.trans16_same_color_ratio <= 0.78, f"16th same {m_oni.trans16_same_color_ratio:.2%}"
+    assert 0.42 <= m_oni.trans8_switch_color_ratio <= 0.78, f"8th switch {m_oni.trans8_switch_color_ratio:.2%}"
+    assert (m_oni.beat4_ka_ratio >= m_oni.beat2_ka_ratio - 0.03) or (m_oni.beat4_ka_ratio >= 0.45), (
+        f"B4={m_oni.beat4_ka_ratio:.2%} vs B2={m_oni.beat2_ka_ratio:.2%}"
+    )
+
+
+def test_reconcile_ml_course_suite_ratios_gogo_lift_quiet_intro_and_finale():
+    from yt_to_tja.ml.polish import _reconcile_ml_course_suite
+    from yt_to_tja.scoring import enforce_monotonic_course_levels
+
+    nm = 36
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.4, dtype=np.float32)
+    feats[:, 144:192] = 0.5
+    feats[:, -4] = 0.7
+    # Bar 0 is silent; bars 1..4 are active quiet intro vocals; bars 5..35 are main song
+    feats[:48, -4] = 0.02
+    feats[48 : 5 * 48, -4] = 0.45
+    gogo_ranges = [(20, 31)]
+    cfg = ChartConfig(difficulties=["Easy", "Normal", "Hard", "Oni"], drumroll_sensitivity=0.0)
+
+    easy = np.zeros(T, dtype=np.int64)
+    normal = np.zeros(T, dtype=np.int64)
+    hard = np.zeros(T, dtype=np.int64)
+    oni = np.zeros(T, dtype=np.int64)
+
+    for m in range(5, 34):
+        b = m * 48
+        in_gg = 20 <= m <= 31
+        # Oni: sparse verses (1-2 notes), dense Go-Go (10 notes) -> triggers >1.50x lift relief
+        if in_gg:
+            for off in (0, 6, 12, 18, 24, 27, 30, 36, 42):
+                oni[b + off] = TOK_DON if off % 12 == 0 else TOK_KA
+        else:
+            oni[b + 0] = TOK_DON
+            oni[b + 24] = TOK_KA
+        # Hard: too close to Oni (>0.82x) -> triggers Hard/Oni thinning
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            hard[b + off] = TOK_DON if off % 12 == 0 else TOK_KA
+        # Normal: too sparse (<0.24x) -> triggers Normal/Oni enrichment
+        normal[b + 0] = TOK_DON
+        # Easy: reasonable quarter anchor
+        easy[b + 0] = TOK_DON
+        if in_gg:
+            easy[b + 24] = TOK_KA
+
+    # Place finale Big Note on bar 33 Beat 1 for every course
+    for arr in (easy, normal, hard, oni):
+        arr[33 * 48] = TOK_BIG_DON
+
+    suite = _reconcile_ml_course_suite(
+        {"Easy": easy, "Normal": normal, "Hard": hard, "Oni": oni},
+        ["Easy", "Normal", "Hard", "Oni"],
+        nm,
+        feats,
+        gogo_ranges,
+        cfg,
+    )
+
+    # Bar 0 (silent) remains empty; bars 1..4 (active quiet intro) receive phrasing!
+    assert np.all(suite["Oni"][:48] == TOK_EMPTY)
+    assert int(np.sum(suite["Oni"][48 : 5 * 48] != TOK_EMPTY)) >= 4
+
+    # Cross-difficulty note ratios are in official Namco bands
+    o_n = int(np.sum((suite["Oni"] >= TOK_DON) & (suite["Oni"] <= TOK_BIG_KA)))
+    h_n = int(np.sum((suite["Hard"] >= TOK_DON) & (suite["Hard"] <= TOK_BIG_KA)))
+    n_n = int(np.sum((suite["Normal"] >= TOK_DON) & (suite["Normal"] <= TOK_BIG_KA)))
+    e_n = int(np.sum((suite["Easy"] >= TOK_DON) & (suite["Easy"] <= TOK_BIG_KA)))
+    assert 0.50 <= h_n / o_n <= 0.78
+    assert 0.28 <= n_n / o_n <= 0.54
+    assert 0.16 <= e_n / o_n <= 0.36
+
+    # Every course preserves a Finale Big Note (3 or 4)
+    for cname, arr in suite.items():
+        nz = np.where((arr != TOK_EMPTY) & (arr != TOK_ROLL_CONT))[0]
+        assert int(arr[nz[-1]]) in (TOK_BIG_DON, TOK_BIG_KA), f"{cname} lost finale Big Note"
+
+    # Monotonic LEVEL helper resolves Hard==Oni collisions while honoring overrides
+    adj = enforce_monotonic_course_levels({"Easy": 3, "Normal": 5, "Hard": 7, "Oni": 7})
+    assert adj["Easy"] < adj["Normal"] < adj["Hard"] < adj["Oni"]
+    adj_ov = enforce_monotonic_course_levels({"Easy": 3, "Normal": 5, "Hard": 7, "Oni": 7}, {"Oni": 7})
+    assert adj_ov["Oni"] == 7 and adj_ov["Hard"] == 6
+
+
+
 
 
