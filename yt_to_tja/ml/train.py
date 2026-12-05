@@ -1,7 +1,7 @@
 """Train and evaluate TaikoChartTransformer on the precomputed OpenTaiko Hub dataset.
 
 Usage:
-    python -m yt_to_tja.ml.train --cache-dir data/namco_cache --out-dir models --epochs 30 --batch-size 16
+    python -m yt_to_tja.ml.train --cache-dir data/namco_cache --out-dir models --epochs 25 --batch-size 24 --lr 5e-4
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import json
 import math
 import random
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -21,15 +21,27 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
+from yt_to_tja.config import ChartConfig, DEFAULT_DIFFICULTY_PRESETS, DIFFICULTY_ORDER
+from yt_to_tja.evaluator import evaluate_tja_namco_quality
 from yt_to_tja.ml import (
+    COURSE_TO_ID,
     GENRE_TO_ID,
+    TOK_BIG_DON,
     TOK_BIG_KA,
     TOK_BOS,
     TOK_DON,
     TOK_EMPTY,
     TOK_KA,
+    TOK_ROLL_CONT,
+    TOK_ROLL_START,
+)
+from yt_to_tja.ml.inference import (
+    _gogo_probs_to_ranges,
+    assemble_tja_from_tokens,
+    compute_deterministic_seed,
 )
 from yt_to_tja.ml.model import ModelConfig, TaikoChartTransformer
+from yt_to_tja.ml.polish import _polish_ml_course_tokens
 
 
 class LRUSongCache:
@@ -53,8 +65,89 @@ class LRUSongCache:
         return loaded
 
 
+def filter_misaligned_charts(
+    charts: List[Dict[str, Any]],
+    songs: Optional[List[Dict[str, Any]]] = None,
+    max_align_lag_ms: float = 35.0,
+    min_align_ratio: float = 1.35,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Filter out charts whose parent song fails onset-alignment sanity thresholds."""
+    song_align: Dict[int, Tuple[float, float]] = {}
+    if songs:
+        for s in songs:
+            song_align[int(s["song_id"])] = (
+                float(s.get("align_lag_ms", 0.0)),
+                float(s.get("align_ratio", 99.0)),
+            )
+
+    kept: List[Dict[str, Any]] = []
+    dropped = 0
+    for c in charts:
+        sid = int(c.get("song_id", -1))
+        if sid in song_align:
+            lag_ms, ratio = song_align[sid]
+        else:
+            lag_ms = float(c.get("align_lag_ms", 0.0))
+            ratio = float(c.get("align_ratio", 99.0))
+        if (max_align_lag_ms > 0 and abs(lag_ms) > max_align_lag_ms) or (
+            min_align_ratio > 0 and ratio < min_align_ratio
+        ):
+            dropped += 1
+            continue
+        kept.append(c)
+    return kept, dropped
+
+
+def _corrupt_prev_tokens(
+    prev_toks: np.ndarray,
+    tib: np.ndarray,
+    valid_len: int,
+    corrupt_prob: float,
+    spurious_hit_prob: float = 0.004,
+) -> None:
+    """Apply exposure-bias token dropout / color-flip corruption to prev_toks in-place.
+
+    Only perturbs non-roll hit tokens (1..4) and occasional empty 16th slots outside rolls,
+    keeping roll state-machine transitions (5/6/7/8/9) and index-0 BOS strictly clean.
+    """
+    if valid_len <= 1 or corrupt_prob <= 0.0:
+        return
+
+    sl = prev_toks[1:valid_len]
+    hit_mask = (sl >= TOK_DON) & (sl <= TOK_BIG_KA)
+    if np.any(hit_mask):
+        hit_pos = np.where(hit_mask)[0]
+        draws = np.random.random(len(hit_pos))
+        chosen = hit_pos[draws < corrupt_prob]
+        if len(chosen) > 0:
+            modes = np.random.random(len(chosen))
+            for pos, m in zip(chosen, modes):
+                if m < 0.5:
+                    sl[pos] = TOK_EMPTY
+                else:
+                    tk = int(sl[pos])
+                    if tk == TOK_DON:
+                        sl[pos] = TOK_KA
+                    elif tk == TOK_KA:
+                        sl[pos] = TOK_DON
+                    elif tk == TOK_BIG_DON:
+                        sl[pos] = TOK_BIG_KA
+                    elif tk == TOK_BIG_KA:
+                        sl[pos] = TOK_BIG_DON
+
+    if spurious_hit_prob > 0.0:
+        # Inject rare stray hits on clean 16th empty slots not adjacent to active rolls
+        roll_mask = (prev_toks[:valid_len] >= TOK_ROLL_START) & (prev_toks[:valid_len] <= TOK_ROLL_CONT)
+        empty_16 = (sl == TOK_EMPTY) & ((tib[1:valid_len] % 3) == 0) & (~roll_mask[1:valid_len]) & (~roll_mask[: valid_len - 1])
+        if np.any(empty_16):
+            epos = np.where(empty_16)[0]
+            inject = epos[np.random.random(len(epos)) < spurious_hit_prob]
+            if len(inject) > 0:
+                sl[inject] = np.random.choice(np.array([TOK_DON, TOK_KA], dtype=np.int64), size=len(inject))
+
+
 class NamcoChartDataset(Dataset):
-    """Dataset of beat-aligned Namco charts with random measure-aligned window cropping and SpecAugment."""
+    """Dataset of beat-aligned Namco charts with SpecAugment, time-masking, and exposure-bias corruption."""
 
     def __init__(
         self,
@@ -64,6 +157,8 @@ class NamcoChartDataset(Dataset):
         is_train: bool = True,
         genre_dropout: float = 0.15,
         spec_augment: bool = True,
+        prev_tok_corrupt_prob: float = 0.12,
+        time_mask_prob: float = 0.40,
     ) -> None:
         self.cache_dir = cache_dir
         self.charts = charts
@@ -71,8 +166,15 @@ class NamcoChartDataset(Dataset):
         self.is_train = is_train
         self.genre_dropout = genre_dropout
         self.spec_augment = spec_augment
+        self.prev_tok_corrupt_prob = prev_tok_corrupt_prob if is_train else 0.0
+        self.time_mask_prob = time_mask_prob if is_train else 0.0
         self._lru: Optional[LRUSongCache] = None
         self.unknown_genre_id = GENRE_TO_ID["Unknown"]
+
+        # Weight each chart's Go-Go loss by 1 / num_courses_in_song so each unique song
+        # contributes once per epoch instead of 4-5x (fixes severe Go-Go memorization).
+        song_counts = Counter(int(c["song_id"]) for c in charts)
+        self.song_course_counts = {sid: max(1, cnt) for sid, cnt in song_counts.items()}
 
     def _get_song(self, npz_rel: str) -> Dict[str, np.ndarray]:
         if self._lru is None:
@@ -143,6 +245,13 @@ class NamcoChartDataset(Dataset):
                 f0 = random.randint(0, 48 - f_w)
                 for scale_off in (0, 48, 96, 144):
                     audio_out[:valid_len, scale_off + f0 : scale_off + f0 + f_w] = 0.0
+            # SpecAugment time-masking (1-2 short spans of 0.25..1.0 bar)
+            if self.time_mask_prob > 0.0 and valid_len >= 96 and random.random() < self.time_mask_prob:
+                n_masks = random.randint(1, 2)
+                for _ in range(n_masks):
+                    t_w = random.randint(12, min(48, valid_len // 4))
+                    t0 = random.randint(0, valid_len - t_w)
+                    audio_out[t0 : t0 + t_w, :192] = 0.0
 
         target_toks = np.full(L, -100, dtype=np.int64)
         target_toks[:valid_len] = tokens[start:end].astype(np.int64)
@@ -152,11 +261,15 @@ class NamcoChartDataset(Dataset):
         if valid_len > 1:
             prev_toks[1:valid_len] = tokens[start : end - 1].astype(np.int64)
 
+        tib_out = np.zeros(L, dtype=np.int64)
+        tib_out[:valid_len] = tib[start:end]
+
+        if self.is_train and self.prev_tok_corrupt_prob > 0.0:
+            _corrupt_prev_tokens(prev_toks, tib_out, valid_len, self.prev_tok_corrupt_prob)
+
         gogo_out = np.full(L, -1.0, dtype=np.float32)
         gogo_out[:valid_len] = gogo[start:end].astype(np.float32)
 
-        tib_out = np.zeros(L, dtype=np.int64)
-        tib_out[:valid_len] = tib[start:end]
         bim_out = np.zeros(L, dtype=np.int64)
         bim_out[:valid_len] = bim[start:end]
         mm4_out = np.zeros(L, dtype=np.int64)
@@ -172,6 +285,8 @@ class NamcoChartDataset(Dataset):
         if self.is_train and random.random() < self.genre_dropout:
             genre_id = self.unknown_genre_id
 
+        gogo_weight_val = 1.0 / float(self.song_course_counts.get(int(meta["song_id"]), 1))
+
         return {
             "audio": torch.from_numpy(audio_out),
             "tib": torch.from_numpy(tib_out),
@@ -181,6 +296,7 @@ class NamcoChartDataset(Dataset):
             "prev_toks": torch.from_numpy(prev_toks),
             "target_toks": torch.from_numpy(target_toks),
             "gogo": torch.from_numpy(gogo_out),
+            "gogo_weight": torch.tensor(gogo_weight_val, dtype=torch.float32),
             "course_id": torch.tensor(int(meta["course_id"]), dtype=torch.long),
             "level": torch.tensor(int(meta["level"]), dtype=torch.long),
             "genre_id": torch.tensor(genre_id, dtype=torch.long),
@@ -205,6 +321,8 @@ def compute_losses(
     target_toks: torch.Tensor,
     gogo_targets: torch.Tensor,
     gogo_weight: float = 0.25,
+    gogo_label_smoothing: float = 0.0,
+    gogo_sample_weights: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Unweighted cross-entropy keeps output probabilities calibrated for sampling!
     note_loss = F.cross_entropy(
@@ -215,10 +333,28 @@ def compute_losses(
 
     gogo_valid = gogo_targets >= 0.0
     if gogo_valid.any():
-        gogo_loss = F.binary_cross_entropy_with_logits(
-            gogo_logits[gogo_valid],
-            gogo_targets[gogo_valid],
-        )
+        targets = gogo_targets
+        if gogo_label_smoothing > 0.0:
+            eps = float(gogo_label_smoothing)
+            targets = targets * (1.0 - eps) + 0.5 * eps
+
+        if gogo_sample_weights is not None:
+            per_tick = F.binary_cross_entropy_with_logits(
+                gogo_logits,
+                targets.clamp(0.0, 1.0),
+                reduction="none",
+            )
+            valid_f = gogo_valid.to(per_tick.dtype)
+            per_sample_den = valid_f.sum(dim=1).clamp_min(1.0)
+            per_sample_bce = (per_tick * valid_f).sum(dim=1) / per_sample_den
+            has_valid = (valid_f.sum(dim=1) > 0).to(per_tick.dtype)
+            # Weight by 1 / num_courses_in_song (scales each song to 1x contribution per epoch)
+            gogo_loss = (per_sample_bce * gogo_sample_weights.to(per_tick.dtype) * has_valid).sum() / has_valid.sum().clamp_min(1.0)
+        else:
+            gogo_loss = F.binary_cross_entropy_with_logits(
+                gogo_logits[gogo_valid],
+                targets[gogo_valid],
+            )
     else:
         gogo_loss = torch.zeros((), device=note_logits.device)
 
@@ -310,6 +446,197 @@ def evaluate(
     }
 
 
+@torch.no_grad()
+def evaluate_autoregressive_namco(
+    model: TaikoChartTransformer,
+    cache_dir: Path,
+    songs: List[Dict[str, Any]],
+    device: torch.device,
+    use_bf16: bool,
+    max_songs: int = 8,
+    temperature: float = 0.80,
+    top_p: float = 0.90,
+) -> Dict[str, float]:
+    """Run real autoregressive model.generate() + Namco quality rubric on held-out songs.
+
+    Measures both RAW (unpolished) model generation quality (ping-pong, odd clusters, Go-Go lift)
+    and production POLISHED Namco rubric score so training progress tracks real playtest quality.
+    """
+    model.eval()
+    # Select deterministic held-out songs with all 4 standard difficulties and >= 32 measures
+    eligible: List[Dict[str, Any]] = []
+    for s in songs:
+        cmap = {c["course"]: c for c in s.get("charts", [])}
+        if all(d in cmap for d in DIFFICULTY_ORDER):
+            oni_c = cmap["Oni"]
+            if int(oni_c.get("num_measures", 0)) >= 32 and int(oni_c.get("num_ticks", 0)) >= 32 * 48:
+                eligible.append(s)
+    if not eligible:
+        return {}
+
+    # Deterministically spread across eligible songs
+    step = max(1, len(eligible) // max(1, max_songs))
+    selected = eligible[::step][:max_songs]
+
+    ticks_per_meas = 48
+    chart_cfg = ChartConfig(difficulties=list(DIFFICULTY_ORDER))
+    ordered_diffs = list(DIFFICULTY_ORDER)
+    B = len(ordered_diffs)
+    course_ids = torch.tensor([COURSE_TO_ID[d] for d in ordered_diffs], device=device, dtype=torch.long)
+
+    raw_scores: List[float] = []
+    pol_scores: List[float] = []
+    pol_passes = 0
+    raw_oni_alt: List[int] = []
+    raw_oni_odd: List[float] = []
+    raw_gogo_lifts: List[float] = []
+
+    for s in selected:
+        npz_path = cache_dir / s["npz"]
+        if not npz_path.exists():
+            continue
+        with np.load(npz_path) as data:
+            cmap = {c["course"]: c for c in s["charts"]}
+            ref_c = cmap["Oni"]
+            c_idx = int(ref_c["chart_idx"])
+            a_idx = int(ref_c["audio_idx"])
+
+            audio_np = data[f"audio_{a_idx}"].astype(np.float32)
+            tib_np = data[f"c{c_idx}_tick_in_beat"].astype(np.int64)
+            bim_np = data[f"c{c_idx}_beat_in_meas"].astype(np.int64)
+            mm4_np = data[f"c{c_idx}_meas_mod4"].astype(np.int64)
+            tick_bpm_np = data[f"c{c_idx}_tick_bpm"].astype(np.float32)
+            mlen_np = data[f"c{c_idx}_meas_len_ticks"].astype(np.float32)
+
+        num_measures = min(len(audio_np) // ticks_per_meas, len(tib_np) // ticks_per_meas)
+        if num_measures < 16:
+            continue
+        T = num_measures * ticks_per_meas
+        audio_np = audio_np[:T]
+        tib_np = tib_np[:T]
+        bim_np = bim_np[:T]
+        mm4_np = mm4_np[:T]
+        tick_bpm_np = tick_bpm_np[:T]
+        mlen_np = mlen_np[:T]
+
+        cont_np = np.zeros((T, 3), dtype=np.float32)
+        cont_np[:, 0] = np.log2(np.clip(tick_bpm_np, 40.0, 400.0) / 120.0)
+        cont_np[:, 1] = (mlen_np / 48.0) - 1.0
+        cont_np[:, 2] = np.arange(T, dtype=np.float32) / max(1.0, float(T))
+
+        audio_t = torch.from_numpy(audio_np).unsqueeze(0).to(device)
+        tib_t = torch.from_numpy(tib_np).unsqueeze(0).to(device)
+        bim_t = torch.from_numpy(bim_np).unsqueeze(0).to(device)
+        mm4_t = torch.from_numpy(mm4_np).unsqueeze(0).to(device)
+        cont_t = torch.from_numpy(cont_np).unsqueeze(0).to(device)
+
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            enc_out, gogo_logits = model.encode_audio_long(audio_t, tib_t, bim_t, mm4_t, cont_t)
+
+        gogo_probs = torch.sigmoid(gogo_logits.float()).squeeze(0).cpu().numpy()
+        bar_rms = np.array(
+            [float(np.mean(audio_np[m * ticks_per_meas : (m + 1) * ticks_per_meas, -4])) for m in range(num_measures)],
+            dtype=np.float32,
+        )
+        gogo_ranges = _gogo_probs_to_ranges(gogo_probs, num_measures, ticks_per_meas, bar_rms=bar_rms)
+
+        levels = torch.tensor(
+            [int(cmap[d].get("level", DEFAULT_DIFFICULTY_PRESETS[d].default_level)) for d in ordered_diffs],
+            device=device,
+            dtype=torch.long,
+        )
+        genre_ids = torch.full((B,), int(s.get("genre_id", GENRE_TO_ID["Unknown"])), device=device, dtype=torch.long)
+
+        gogo_tick_np = np.zeros(T, dtype=np.bool_)
+        for gs, ge in gogo_ranges:
+            gogo_tick_np[gs * ticks_per_meas : min(T, (ge + 1) * ticks_per_meas)] = True
+        gogo_tick_t = torch.from_numpy(gogo_tick_np).to(device)
+
+        base_bpm = float(s.get("base_bpm", 140.0))
+        duration_sec = float(s.get("duration_sec", max(10.0, num_measures * 4.0 * 60.0 / max(40.0, base_bpm))))
+        seed = compute_deterministic_seed(str(s.get("title", "val")), base_bpm, T)
+
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            gen_tokens = model.generate(
+                enc_out=enc_out.expand(B, -1, -1),
+                tick_in_beat=tib_t.squeeze(0),
+                course_id=course_ids,
+                level=levels,
+                genre_id=genre_ids,
+                temperature=temperature,
+                top_p=top_p,
+                allow_48th_ticks=False,
+                gogo_tick_mask=gogo_tick_t,
+                seed=seed,
+            )
+
+        gen_np = gen_tokens.cpu().numpy()
+        raw_map = {d: gen_np[i] for i, d in enumerate(ordered_diffs)}
+        pol_map = {
+            d: _polish_ml_course_tokens(gen_np[i], d, num_measures, audio_np, gogo_ranges, chart_cfg, ticks_per_meas)
+            for i, d in enumerate(ordered_diffs)
+        }
+
+        raw_tja, _ = assemble_tja_from_tokens(
+            course_tokens=raw_map,
+            ordered_difficulties=ordered_diffs,
+            num_measures=num_measures,
+            bpm=base_bpm,
+            duration_sec=duration_sec,
+            offset_sec=0.0,
+            demo_start_sec=0.0,
+            title=str(s.get("title", "ValSong")),
+            artist="Val",
+            genre=str(s.get("genre", "Variety")),
+            gogo_ranges=gogo_ranges,
+            config=chart_cfg,
+            ticks_per_meas=ticks_per_meas,
+        )
+        pol_tja, _ = assemble_tja_from_tokens(
+            course_tokens=pol_map,
+            ordered_difficulties=ordered_diffs,
+            num_measures=num_measures,
+            bpm=base_bpm,
+            duration_sec=duration_sec,
+            offset_sec=0.0,
+            demo_start_sec=0.0,
+            title=str(s.get("title", "ValSong")),
+            artist="Val",
+            genre=str(s.get("genre", "Variety")),
+            gogo_ranges=gogo_ranges,
+            config=chart_cfg,
+            ticks_per_meas=ticks_per_meas,
+        )
+
+        raw_rep = evaluate_tja_namco_quality(raw_tja)
+        pol_rep = evaluate_tja_namco_quality(pol_tja)
+        raw_scores.append(raw_rep.score)
+        pol_scores.append(pol_rep.score)
+        if pol_rep.passed:
+            pol_passes += 1
+
+        oni_raw = raw_rep.courses.get("Oni")
+        if oni_raw is not None:
+            raw_oni_alt.append(oni_raw.max_alt_chain)
+            if oni_raw.cluster16_total > 0:
+                raw_oni_odd.append(oni_raw.cluster16_odd_ratio)
+            if oni_raw.gogo_time_share > 0.0:
+                raw_gogo_lifts.append(oni_raw.gogo_nps_lift)
+
+    if not raw_scores:
+        return {}
+
+    return {
+        "n_songs": len(raw_scores),
+        "raw_namco_score": round(float(np.mean(raw_scores)), 2),
+        "pol_namco_score": round(float(np.mean(pol_scores)), 2),
+        "pol_pass_rate": round(float(pol_passes) / float(len(pol_scores)), 3),
+        "raw_oni_max_alt": round(float(np.mean(raw_oni_alt)), 2) if raw_oni_alt else 0.0,
+        "raw_oni_odd_ratio": round(float(np.mean(raw_oni_odd)), 3) if raw_oni_odd else 0.0,
+        "raw_gogo_lift": round(float(np.mean(raw_gogo_lifts)), 3) if raw_gogo_lifts else 0.0,
+    }
+
+
 def train(args: argparse.Namespace) -> None:
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -321,12 +648,24 @@ def train(args: argparse.Namespace) -> None:
 
     manifest_path = args.cache_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    all_songs = manifest.get("songs", [])
     all_charts = manifest["charts"]
 
-    train_charts = [c for c in all_charts if c["split"] == "train"]
+    raw_train_charts = [c for c in all_charts if c["split"] == "train"]
+    train_charts, dropped_train = filter_misaligned_charts(
+        raw_train_charts,
+        songs=all_songs,
+        max_align_lag_ms=args.max_align_lag_ms,
+        min_align_ratio=args.min_align_ratio,
+    )
     val_charts = [c for c in all_charts if c["split"] == "val"]
     test_charts = [c for c in all_charts if c["split"] == "test"]
-    print(f"[train] Splits: train={len(train_charts)} charts, val={len(val_charts)}, test={len(test_charts)}")
+    val_songs = [s for s in all_songs if s.get("split") == "val"]
+    test_songs = [s for s in all_songs if s.get("split") == "test"]
+    print(
+        f"[train] Splits: train={len(train_charts)} charts (filtered {dropped_train} misaligned), "
+        f"val={len(val_charts)}, test={len(test_charts)}"
+    )
 
     cfg = ModelConfig(
         d_model=args.d_model,
@@ -336,12 +675,25 @@ def train(args: argparse.Namespace) -> None:
         ff_dim=args.ff_dim,
         dropout=args.dropout,
         max_train_len=args.seq_len,
+        gogo_pooling=args.gogo_pooling,
+        gogo_dropout=args.gogo_dropout,
     )
     model = TaikoChartTransformer(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"[train] TaikoChartTransformer parameters: {n_params / 1e6:.2f}M")
+    print(
+        f"[train] TaikoChartTransformer parameters: {n_params / 1e6:.2f}M "
+        f"(gogo_pooling={cfg.gogo_pooling}, gogo_dropout={cfg.gogo_dropout}, "
+        f"prev_corrupt={args.prev_tok_corrupt_prob}, gogo_smooth={args.gogo_label_smoothing})"
+    )
 
-    train_ds = NamcoChartDataset(args.cache_dir, train_charts, seq_len=args.seq_len, is_train=True)
+    train_ds = NamcoChartDataset(
+        args.cache_dir,
+        train_charts,
+        seq_len=args.seq_len,
+        is_train=True,
+        prev_tok_corrupt_prob=args.prev_tok_corrupt_prob,
+        time_mask_prob=args.time_mask_prob,
+    )
     val_ds = NamcoChartDataset(args.cache_dir, val_charts, seq_len=args.seq_len, is_train=False)
 
     train_loader = DataLoader(
@@ -399,7 +751,7 @@ def train(args: argparse.Namespace) -> None:
     history_path = args.out_dir / "train_history.json"
 
     start_epoch = 1
-    best_val_loss = float("inf")
+    best_val_score = float("inf")
     history: List[Dict[str, Any]] = []
 
     if args.resume and args.resume.exists():
@@ -410,8 +762,8 @@ def train(args: argparse.Namespace) -> None:
         if "scheduler_state" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler_state"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
-        best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
-        print(f"[train] Resumed from {args.resume} at epoch {start_epoch} (best_val_loss={best_val_loss:.4f})")
+        best_val_score = float(ckpt.get("best_val_loss", float("inf")))
+        print(f"[train] Resumed from {args.resume} at epoch {start_epoch} (best_val_score={best_val_score:.4f})")
 
     global_step = (start_epoch - 1) * len(train_loader)
     t_train_start = time.time()
@@ -433,6 +785,7 @@ def train(args: argparse.Namespace) -> None:
             prev_toks = batch["prev_toks"].to(device, non_blocking=True)
             target_toks = batch["target_toks"].to(device, non_blocking=True)
             gogo = batch["gogo"].to(device, non_blocking=True)
+            gogo_w = batch["gogo_weight"].to(device, non_blocking=True)
             course_id = batch["course_id"].to(device, non_blocking=True)
             level = batch["level"].to(device, non_blocking=True)
             genre_id = batch["genre_id"].to(device, non_blocking=True)
@@ -440,7 +793,14 @@ def train(args: argparse.Namespace) -> None:
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 note_logits, gogo_logits = model(audio, tib, bim, mm4, cont, prev_toks, course_id, level, genre_id)
-                loss, n_loss, g_loss = compute_losses(note_logits, gogo_logits, target_toks, gogo)
+                loss, n_loss, g_loss = compute_losses(
+                    note_logits,
+                    gogo_logits,
+                    target_toks,
+                    gogo,
+                    gogo_label_smoothing=args.gogo_label_smoothing,
+                    gogo_sample_weights=gogo_w,
+                )
 
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -461,11 +821,13 @@ def train(args: argparse.Namespace) -> None:
         tr_note = tr_note_sum / max(1, n_steps)
         tr_gogo = tr_gogo_sum / max(1, n_steps)
 
-        is_best = val_metrics["note_loss"] < best_val_loss
+        # Select best checkpoint prioritizing val_note while guarding against Go-Go drift
+        val_select = val_metrics["note_loss"] + args.val_gogo_select_weight * val_metrics["gogo_loss"]
+        is_best = val_select < best_val_score
         if is_best:
-            best_val_loss = val_metrics["note_loss"]
+            best_val_score = val_select
 
-        row = {
+        row: Dict[str, Any] = {
             "epoch": epoch,
             "lr": round(cur_lr, 6),
             "train_loss": round(tr_loss, 4),
@@ -474,24 +836,54 @@ def train(args: argparse.Namespace) -> None:
             "val_loss": round(val_metrics["loss"], 4),
             "val_note": round(val_metrics["note_loss"], 4),
             "val_gogo": round(val_metrics["gogo_loss"], 4),
+            "val_select": round(val_select, 4),
             "val_onset_f1": round(val_metrics["onset_f1"], 4),
             "val_dk_acc": round(val_metrics["dk_acc"], 4),
             "val_gogo_f1": round(val_metrics["gogo_f1"], 4),
             "val_density_ratio": round(val_metrics["density_ratio"], 3),
             "sec": round(ep_sec, 1),
         }
-        history.append(row)
-        history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
 
         star = " *BEST*" if is_best else ""
         print(
             f"Ep {epoch:02d}/{args.epochs:02d} ({ep_sec:5.1f}s) | lr={cur_lr:.2e} | "
             f"tr={tr_loss:.4f} (n={tr_note:.4f}, g={tr_gogo:.4f}) | "
-            f"val={val_metrics['loss']:.4f} (n={val_metrics['note_loss']:.4f}) | "
+            f"val={val_metrics['loss']:.4f} (n={val_metrics['note_loss']:.4f}, g={val_metrics['gogo_loss']:.4f}) | "
             f"onsetF1={val_metrics['onset_f1']:.3f} DK={val_metrics['dk_acc']:.3f} "
             f"gogoF1={val_metrics['gogo_f1']:.3f} dens={val_metrics['density_ratio']:.2f}{star}",
             flush=True,
         )
+
+        # Periodic autoregressive Namco rubric validation on held-out songs
+        if (
+            args.eval_gen_every > 0
+            and val_songs
+            and (epoch % args.eval_gen_every == 0 or epoch == args.epochs)
+        ):
+            gen_t0 = time.time()
+            gen_metrics = evaluate_autoregressive_namco(
+                model=model,
+                cache_dir=args.cache_dir,
+                songs=val_songs,
+                device=device,
+                use_bf16=use_bf16,
+                max_songs=args.eval_gen_songs,
+            )
+            if gen_metrics:
+                row["val_gen"] = gen_metrics
+                print(
+                    f"  [VAL-GEN ({gen_metrics['n_songs']} songs, {time.time() - gen_t0:.1f}s)] "
+                    f"raw_namco={gen_metrics['raw_namco_score']:.1f} | "
+                    f"pol_namco={gen_metrics['pol_namco_score']:.1f} "
+                    f"(pass={gen_metrics['pol_pass_rate'] * 100:.0f}%) | "
+                    f"raw_oni_alt={gen_metrics['raw_oni_max_alt']:.1f} "
+                    f"raw_odd={gen_metrics['raw_oni_odd_ratio']:.2f} "
+                    f"raw_gogo_lift={gen_metrics['raw_gogo_lift']:.2f}x",
+                    flush=True,
+                )
+
+        history.append(row)
+        history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
 
         ckpt_payload = {
             "model_config": cfg.to_dict(),
@@ -499,7 +891,7 @@ def train(args: argparse.Namespace) -> None:
             "optimizer_state": optimizer.state_dict(),
             "scheduler_state": scheduler.state_dict(),
             "epoch": epoch,
-            "best_val_loss": best_val_loss,
+            "best_val_loss": best_val_score,
             "val_metrics": val_metrics,
         }
         torch.save(ckpt_payload, last_path)
@@ -510,7 +902,7 @@ def train(args: argparse.Namespace) -> None:
                     "model_config": cfg.to_dict(),
                     "model_state": model.state_dict(),
                     "epoch": epoch,
-                    "best_val_loss": best_val_loss,
+                    "best_val_loss": best_val_score,
                     "val_metrics": val_metrics,
                 },
                 best_path,
@@ -525,11 +917,31 @@ def train(args: argparse.Namespace) -> None:
         test_metrics = evaluate(model, test_loader, device, use_bf16)
         print(
             f"\n[TEST] best_epoch={best_ckpt['epoch']} | "
-            f"loss={test_metrics['loss']:.4f} note={test_metrics['note_loss']:.4f} | "
+            f"loss={test_metrics['loss']:.4f} note={test_metrics['note_loss']:.4f} gogo={test_metrics['gogo_loss']:.4f} | "
             f"onsetF1={test_metrics['onset_f1']:.3f} DK={test_metrics['dk_acc']:.3f} "
             f"gogoF1={test_metrics['gogo_f1']:.3f} dens={test_metrics['density_ratio']:.2f}",
             flush=True,
         )
+        if args.eval_gen_songs > 0 and test_songs:
+            test_gen = evaluate_autoregressive_namco(
+                model=model,
+                cache_dir=args.cache_dir,
+                songs=test_songs,
+                device=device,
+                use_bf16=use_bf16,
+                max_songs=args.eval_gen_songs,
+            )
+            if test_gen:
+                print(
+                    f"[TEST-GEN ({test_gen['n_songs']} songs)] "
+                    f"raw_namco={test_gen['raw_namco_score']:.1f} | "
+                    f"pol_namco={test_gen['pol_namco_score']:.1f} "
+                    f"(pass={test_gen['pol_pass_rate'] * 100:.0f}%) | "
+                    f"raw_oni_alt={test_gen['raw_oni_max_alt']:.1f} "
+                    f"raw_odd={test_gen['raw_oni_odd_ratio']:.2f} "
+                    f"raw_gogo_lift={test_gen['raw_gogo_lift']:.2f}x",
+                    flush=True,
+                )
 
     print(f"[train] Done in {(time.time() - t_train_start) / 60.0:.1f} min. Best model: {best_path}")
 
@@ -553,6 +965,17 @@ def main() -> int:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path, default=None)
+    # v2 ML training improvements
+    parser.add_argument("--no-gogo-pooling", dest="gogo_pooling", action="store_false", default=True)
+    parser.add_argument("--gogo-dropout", type=float, default=0.35)
+    parser.add_argument("--gogo-label-smoothing", type=float, default=0.05)
+    parser.add_argument("--val-gogo-select-weight", type=float, default=0.05)
+    parser.add_argument("--prev-tok-corrupt-prob", type=float, default=0.12)
+    parser.add_argument("--time-mask-prob", type=float, default=0.40)
+    parser.add_argument("--max-align-lag-ms", type=float, default=35.0)
+    parser.add_argument("--min-align-ratio", type=float, default=1.35)
+    parser.add_argument("--eval-gen-every", type=int, default=5)
+    parser.add_argument("--eval-gen-songs", type=int, default=8)
     args = parser.parse_args()
 
     train(args)

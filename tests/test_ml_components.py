@@ -342,3 +342,205 @@ def test_polish_ml_fixes_ping_pong_clearance_repetition_grammar_and_finale():
     assert rep.courses["Oni"].roll_post_clearance_half_rate >= 0.99
     assert rep.courses["Oni"].cluster16_odd_ratio >= 0.80
     assert rep.courses["Oni"].finale_char in ("3", "4", "8")
+
+
+def test_compute_deterministic_seed_is_sha256_stable():
+    import hashlib
+    from yt_to_tja.ml.inference import compute_deterministic_seed
+
+    s1 = compute_deterministic_seed("千本桜 & <Test>", 154.04, 4800)
+    s2 = compute_deterministic_seed("千本桜 & <Test>", 154.01, 4800)
+    expected = int.from_bytes(hashlib.sha256("千本桜 & <Test>|154.0|4800".encode("utf-8")).digest()[:4], "big") % (2**31 - 1)
+    assert s1 == s2 == expected
+    assert 0 <= s1 < 2**31 - 1
+
+
+def test_rotary_embedding_extends_dynamically_for_long_tracks():
+    from yt_to_tja.ml.model import RotaryEmbedding
+
+    rope_small = RotaryEmbedding(head_dim=32, max_len=64)
+    rope_large = RotaryEmbedding(head_dim=32, max_len=512)
+    x = torch.randn(2, 4, 24, 32)
+
+    out_dyn = rope_small(x, offset=200)
+    out_ref = rope_large(x, offset=200)
+    assert out_dyn.shape == x.shape
+    assert torch.allclose(out_dyn, out_ref, atol=1e-5)
+    assert rope_small.cos_cached.shape[0] >= 224
+
+
+def test_tja_parser_resets_course_level_bpm_and_offset(tmp_path: Path):
+    from yt_to_tja.ml.tja_parser import parse_tja_file
+
+    audio_file = tmp_path / "song.ogg"
+    audio_file.write_bytes(b"OggS")  # existence check only during parse_tja_file
+    tja_path = tmp_path / "song.tja"
+    tja_path.write_text(
+        "\n".join(
+            [
+                "TITLE:Leak Check",
+                "BPM:150",
+                "WAVE:song.ogg",
+                "OFFSET:-1.000",
+                "",
+                "COURSE:Oni",
+                "LEVEL:8",
+                "BPM:180",
+                "OFFSET:-0.250",
+                "#START",
+                "1212,",
+                "1212,",
+                "1212,",
+                "1212,",
+                "#END",
+                "",
+                "COURSE:Hard",
+                "LEVEL:6",
+                "#START",
+                "1212,",
+                "1212,",
+                "1212,",
+                "1212,",
+                "#END",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    song = parse_tja_file(tja_path)
+    assert song is not None
+    assert abs(song.base_bpm - 150.0) < 1e-4
+    assert abs(song.offset - (-1.0)) < 1e-4
+    by_course = {c.course: c for c in song.charts}
+    assert set(by_course.keys()) == {"Oni", "Hard"}
+    # Oni used its override (180 BPM, -0.25s offset -> starts at +0.25s)
+    assert abs(float(by_course["Oni"].tick_bpm[0]) - 180.0) < 1e-3
+    assert abs(float(by_course["Oni"].tick_times[0]) - 0.25) < 1e-4
+    # Hard MUST reset back to global 150 BPM, -1.0s offset (starts at +1.0s)
+    assert abs(float(by_course["Hard"].tick_bpm[0]) - 150.0) < 1e-3
+    assert abs(float(by_course["Hard"].tick_times[0]) - 1.00) < 1e-4
+
+
+def test_polish_enforces_big_note_budget_and_clearance_after_pass5():
+    nm = 64
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    cfg = ChartConfig(difficulties=["Easy"], drumroll_sensitivity=0.0)
+
+    # 64 identical repeated Easy bars already packed with 20% Big Dons so Pass 5 triggers heavily
+    easy_raw = np.zeros(T, dtype=np.int64)
+    for m in range(nm):
+        base = m * 48
+        easy_raw[base] = TOK_BIG_DON if (m % 5 == 0) else TOK_DON
+        easy_raw[base + 24] = TOK_DON
+
+    pol = _polish_ml_course_tokens(easy_raw, "Easy", nm, feats, [], cfg)
+    hits = np.where((pol >= TOK_DON) & (pol <= TOK_BIG_KA))[0]
+    bigs = [int(i) for i in hits if pol[i] in (TOK_BIG_DON, TOK_BIG_KA)]
+    # Exclude the single finale promotion from the pre-finale 20% cap
+    non_final_bigs = [i for i in bigs if i != int(hits[-1])]
+    assert len(non_final_bigs) <= max(1, int(0.20 * len(hits)))
+    # Every Big Note must preserve >= 6 ticks post-clearance
+    for pos_i, idx in enumerate(hits):
+        if pol[idx] in (TOK_BIG_DON, TOK_BIG_KA) and pos_i + 1 < len(hits):
+            assert int(hits[pos_i + 1] - idx) >= 6
+
+
+def test_mel_extractor_is_cached_per_device():
+    from yt_to_tja.ml.inference import _get_mel_extractor
+
+    ex1 = _get_mel_extractor(torch.device("cpu"))
+    ex2 = _get_mel_extractor(torch.device("cpu"))
+    assert ex1 is ex2
+
+
+def test_v2_gogo_pooling_corrupt_prev_tokens_and_alignment_filter():
+    from yt_to_tja.ml.train import _corrupt_prev_tokens, compute_losses, filter_misaligned_charts
+
+    cfg_v2 = ModelConfig(
+        d_model=64,
+        n_heads=4,
+        enc_layers=1,
+        dec_layers=1,
+        ff_dim=128,
+        dropout=0.0,
+        max_train_len=96,
+        gogo_pooling=True,
+        gogo_dropout=0.35,
+    )
+    model_v2 = TaikoChartTransformer(cfg_v2)
+    model_v2.eval()
+
+    # Non-multiple of 48 length (100 ticks) exercises tail padding in measure-level pooling
+    B, T = 2, 100
+    audio = torch.randn(B, T, AUDIO_FEAT_DIM)
+    tib = torch.arange(T).unsqueeze(0).expand(B, -1) % 12
+    bim = (torch.arange(T).unsqueeze(0).expand(B, -1) // 12) % 4
+    mm4 = (torch.arange(T).unsqueeze(0).expand(B, -1) // 48) % 4
+    cont = torch.zeros(B, T, 3)
+    prev = torch.zeros(B, T, dtype=torch.long)
+
+    note_logits, gogo_logits = model_v2(
+        audio, tib, bim, mm4, cont, prev,
+        torch.tensor([0, 3]), torch.tensor([3, 8]), torch.tensor([0, 1]),
+    )
+    assert note_logits.shape == (B, T, 10)
+    assert gogo_logits.shape == (B, T)
+    # Within each 48-tick bar, pooled Go-Go logits must be bar-coherent (constant across the 48 ticks)
+    assert torch.allclose(gogo_logits[:, 0:48], gogo_logits[:, 0:1].expand(B, 48))
+    assert torch.allclose(gogo_logits[:, 48:96], gogo_logits[:, 48:49].expand(B, 48))
+
+    # Weighted & label-smoothed loss runs cleanly
+    targets = torch.zeros(B, T, dtype=torch.long)
+    gogo_t = torch.ones(B, T, dtype=torch.float32)
+    weights = torch.tensor([0.25, 0.25], dtype=torch.float32)
+    tot, n_l, g_l = compute_losses(
+        note_logits, gogo_logits, targets, gogo_t,
+        gogo_label_smoothing=0.05, gogo_sample_weights=weights,
+    )
+    assert torch.isfinite(tot) and torch.isfinite(n_l) and torch.isfinite(g_l)
+
+    # Alignment outlier filter
+    songs = [
+        {"song_id": 1, "align_lag_ms": 5.0, "align_ratio": 2.5},
+        {"song_id": 2, "align_lag_ms": 50.0, "align_ratio": 2.5},
+        {"song_id": 3, "align_lag_ms": 0.0, "align_ratio": 1.0},
+    ]
+    charts = [{"song_id": 1}, {"song_id": 2}, {"song_id": 3}]
+    kept, dropped = filter_misaligned_charts(charts, songs=songs, max_align_lag_ms=35.0, min_align_ratio=1.35)
+    assert [c["song_id"] for c in kept] == [1]
+    assert dropped == 2
+
+    # Exposure-bias prev_toks corruption preserves roll state tokens (5..9) and BOS
+    np.random.seed(7)
+    pt = np.array([10, TOK_DON, TOK_KA, TOK_ROLL_START, TOK_ROLL_CONT, TOK_ROLL_END, TOK_DON, TOK_KA], dtype=np.int64)
+    tib_arr = np.arange(len(pt), dtype=np.int64) * 3 % 12
+    _corrupt_prev_tokens(pt, tib_arr, len(pt), corrupt_prob=1.0, spurious_hit_prob=0.0)
+    assert pt[0] == 10
+    assert pt[3] == TOK_ROLL_START and pt[4] == TOK_ROLL_CONT and pt[5] == TOK_ROLL_END
+
+
+def test_gradio_html_escaping_and_cli_eval_flag():
+    import app
+    import main as cli_main
+
+    rendered = app._render_metrics_html(
+        title="<script>alert(1)</script> & Rock",
+        artist="A < B & C",
+        bpm=150.0,
+        first_beat=0.1,
+        offset_sec=-0.1,
+        demo_start=10.0,
+        duration=120.0,
+        gogo_count=2,
+    )
+    assert "<script>" not in rendered
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp; Rock" in rendered
+    assert "A &lt; B &amp; C" in rendered
+
+    parser = cli_main.build_parser()
+    parsed = parser.parse_args(["--input", "song.ogg", "--style", "ML Transformer", "--difficulties", "Oni", "Edit", "--eval"])
+    assert parsed.run_eval is True
+    assert parsed.difficulties == ["Oni", "Edit"]
+

@@ -43,6 +43,10 @@ class ModelConfig:
     dropout: float = 0.10
     max_train_len: int = 1536  # 32 measures of 4/4 (128 beats, ~50s)
     max_rope_len: int = 16384
+    # v2 Go-Go head regularization (defaults False so v1 checkpoints load seamlessly)
+    gogo_pooling: bool = False
+    gogo_dropout: float = 0.35
+    gogo_pool_size: int = 48
 
     def to_dict(self) -> Dict:
         return asdict(self)
@@ -66,21 +70,33 @@ class RMSNorm(nn.Module):
 
 
 class RotaryEmbedding(nn.Module):
-    """Precomputed 1D RoPE table supporting arbitrary offset slicing for KV-cached decoding."""
+    """Precomputed 1D RoPE table supporting arbitrary offset slicing and dynamic length extension."""
 
     def __init__(self, head_dim: int, max_len: int = 16384, theta: float = 10000.0) -> None:
         super().__init__()
+        self.head_dim = head_dim
+        self.theta = theta
         inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
-        t = torch.arange(max_len, dtype=torch.float32)
-        freqs = torch.outer(t, inv_freq)  # [max_len, head_dim // 2]
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._build_cache(max_len, device=inv_freq.device)
+
+    def _build_cache(self, length: int, device: torch.device) -> None:
+        t = torch.arange(length, device=device, dtype=torch.float32)
+        freqs = torch.outer(t, self.inv_freq.to(device))  # [length, head_dim // 2]
         self.register_buffer("cos_cached", freqs.cos(), persistent=False)
         self.register_buffer("sin_cached", freqs.sin(), persistent=False)
+
+    def _ensure_len(self, needed: int, device: torch.device) -> None:
+        if needed > self.cos_cached.shape[0]:
+            new_len = max(needed, self.cos_cached.shape[0] * 2)
+            self._build_cache(new_len, device=device)
 
     def forward(self, x: torch.Tensor, offset: int = 0) -> torch.Tensor:
         # x: [B, H, T, D]
         T = x.shape[2]
-        cos = self.cos_cached[offset : offset + T].to(x.dtype)[None, None, :, :]
-        sin = self.sin_cached[offset : offset + T].to(x.dtype)[None, None, :, :]
+        self._ensure_len(offset + T, device=x.device)
+        cos = self.cos_cached[offset : offset + T].to(device=x.device, dtype=x.dtype)[None, None, :, :]
+        sin = self.sin_cached[offset : offset + T].to(device=x.device, dtype=x.dtype)[None, None, :, :]
         x1 = x[..., 0::2]
         x2 = x[..., 1::2]
         out1 = x1 * cos - x2 * sin
@@ -216,7 +232,17 @@ class TaikoChartTransformer(nn.Module):
         self.enc_norm = RMSNorm(d)
 
         # Auxiliary song-level Go-Go Time predictor from bidirectional audio encoder
-        self.gogo_head = nn.Linear(d, 1)
+        if cfg.gogo_pooling:
+            # v2: measure-level mean+max pooling with strong dropout to eliminate tick-level memorization
+            self.gogo_head: nn.Module = nn.Sequential(
+                nn.Dropout(cfg.gogo_dropout),
+                nn.Linear(2 * d, d // 2),
+                nn.SiLU(),
+                nn.Dropout(cfg.gogo_dropout),
+                nn.Linear(d // 2, 1),
+            )
+        else:
+            self.gogo_head = nn.Linear(d, 1)
 
         # --- Conditioning & Causal Chart Decoder ---
         self.course_emb = nn.Embedding(NUM_COURSES, d)
@@ -283,8 +309,29 @@ class TaikoChartTransformer(nn.Module):
         for blk in self.enc_blocks:
             x, _ = blk(x, self.rope, pos_offset=0)
         enc_out = self.enc_norm(x)
-        gogo_logits = self.gogo_head(enc_out).squeeze(-1)
+        gogo_logits = self._predict_gogo(enc_out)
         return enc_out, gogo_logits
+
+    def _predict_gogo(self, enc_out: torch.Tensor) -> torch.Tensor:
+        """Predict per-tick Go-Go logits [B, T], optionally via measure-level mean+max pooling."""
+        if not self.cfg.gogo_pooling:
+            return self.gogo_head(enc_out).squeeze(-1)
+
+        B, T, D = enc_out.shape
+        pool = max(1, int(self.cfg.gogo_pool_size))
+        rem = T % pool
+        if rem != 0:
+            pad_n = pool - rem
+            enc_padded = torch.cat([enc_out, enc_out[:, -1:, :].expand(B, pad_n, D)], dim=1)
+        else:
+            enc_padded = enc_out
+        num_bars = enc_padded.shape[1] // pool
+        bars = enc_padded.view(B, num_bars, pool, D)
+        bar_mean = bars.mean(dim=2)
+        bar_max = bars.amax(dim=2)
+        bar_feat = torch.cat([bar_mean, bar_max], dim=-1)  # [B, num_bars, 2*D]
+        bar_logits = self.gogo_head(bar_feat).squeeze(-1)  # [B, num_bars]
+        return bar_logits.repeat_interleave(pool, dim=1)[:, :T]
 
     @torch.no_grad()
     def encode_audio_long(

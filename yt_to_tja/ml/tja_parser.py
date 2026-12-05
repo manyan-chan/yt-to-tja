@@ -464,8 +464,11 @@ def parse_tja_file(tja_path: Path) -> Optional[ParsedSong]:
     base_bpm = 120.0
     offset = 0.0
 
-    # Parse global header lines (before first #START)
+    # Parse global header lines (before first #START; stop updating globals once COURSE: begins if already set)
     raw_lines = text.splitlines()
+    seen_course_hdr = False
+    has_global_bpm = False
+    has_global_offset = False
     for raw in raw_lines:
         s = raw.split("//", 1)[0].strip()
         if not s:
@@ -473,6 +476,9 @@ def parse_tja_file(tja_path: Path) -> Optional[ParsedSong]:
         up = s.upper()
         if up.startswith("#START"):
             break
+        if up.startswith("COURSE:"):
+            seen_course_hdr = True
+            continue
         if up.startswith("TITLE:"):
             title = s.split(":", 1)[1].strip() or title
         elif up.startswith("SUBTITLE:"):
@@ -482,15 +488,21 @@ def parse_tja_file(tja_path: Path) -> Optional[ParsedSong]:
         elif up.startswith("WAVE:"):
             wave = s.split(":", 1)[1].strip()
         elif up.startswith("BPM:"):
-            try:
-                base_bpm = float(s.split(":", 1)[1].strip())
-            except ValueError:
-                pass
+            if not seen_course_hdr or not has_global_bpm:
+                try:
+                    base_bpm = float(s.split(":", 1)[1].strip())
+                    if not seen_course_hdr:
+                        has_global_bpm = True
+                except ValueError:
+                    pass
         elif up.startswith("OFFSET:"):
-            try:
-                offset = float(s.split(":", 1)[1].strip())
-            except ValueError:
-                pass
+            if not seen_course_hdr or not has_global_offset:
+                try:
+                    offset = float(s.split(":", 1)[1].strip())
+                    if not seen_course_hdr:
+                        has_global_offset = True
+                except ValueError:
+                    pass
 
     if not wave:
         return None
@@ -521,6 +533,9 @@ def parse_tja_file(tja_path: Path) -> Optional[ParsedSong]:
             if up.startswith("COURSE:"):
                 v = s.split(":", 1)[1].strip().lower()
                 cur_course = _RAW_COURSE_MAP.get(v, v)
+                # Reset any course-level overrides back to global defaults
+                cur_bpm = base_bpm
+                cur_offset = offset
             elif up.startswith("LEVEL:"):
                 try:
                     cur_level = int(float(s.split(":", 1)[1].strip()))
@@ -558,6 +573,8 @@ def parse_tja_file(tja_path: Path) -> Optional[ParsedSong]:
                 in_chart = False
                 skip_chart = False
                 chart_lines = []
+                cur_bpm = base_bpm
+                cur_offset = offset
             elif not skip_chart:
                 chart_lines.append(s)
 

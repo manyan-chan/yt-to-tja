@@ -112,6 +112,8 @@ def build_cache(
     device: str = "auto",
     workers: int = 12,
     limit: Optional[int] = None,
+    max_align_lag_ms: float = 35.0,
+    min_align_ratio: float = 1.35,
 ) -> Dict[str, Any]:
     t0 = time.time()
     dev = _select_device(device)
@@ -137,6 +139,7 @@ def build_cache(
     token_counts = Counter()
     lags: List[float] = []
     skipped = 0
+    skipped_misaligned = 0
     total_ticks_saved = 0
     unique_timelines = 0
 
@@ -179,6 +182,11 @@ def build_cache(
             # Pick Oni (or highest course) as alignment reference
             ref_chart = max(song.charts, key=lambda c: (c.course_id, c.num_notes))
             best_lag_ms, peak_ratio = _check_song_alignment(frame_feats, ref_chart, duration_sec)
+            if (max_align_lag_ms > 0 and abs(best_lag_ms) > max_align_lag_ms) or (
+                min_align_ratio > 0 and peak_ratio < min_align_ratio
+            ):
+                skipped_misaligned += 1
+                continue
             lags.append(best_lag_ms)
 
             # Deduplicate timelines across Easy/Normal/Hard/Oni/Edit within the same song
@@ -278,6 +286,7 @@ def build_cache(
                 "genre_id": s["genre_id"],
                 "base_bpm": s["base_bpm"],
                 "align_lag_ms": s["align_lag_ms"],
+                "align_ratio": s["align_ratio"],
                 **cm,
             })
 
@@ -287,6 +296,9 @@ def build_cache(
         "num_songs": len(manifest_songs),
         "num_charts": len(manifest_charts),
         "skipped": skipped,
+        "skipped_misaligned": skipped_misaligned,
+        "max_align_lag_ms": max_align_lag_ms,
+        "min_align_ratio": min_align_ratio,
         "unique_timelines": unique_timelines,
         "total_audio_ticks": total_ticks_saved,
         "split_charts": dict(split_counts),
@@ -327,6 +339,18 @@ def main() -> int:
     parser.add_argument("--device", type=str, default="auto", help="Device: auto, cuda:1, cpu.")
     parser.add_argument("--workers", type=int, default=12, help="Parallel CPU audio loader threads.")
     parser.add_argument("--limit", type=int, default=None, help="Optional limit for smoke testing.")
+    parser.add_argument(
+        "--max-align-lag-ms",
+        type=float,
+        default=35.0,
+        help="Exclude songs with |align_lag_ms| above this threshold (0 to disable; default: 35.0).",
+    )
+    parser.add_argument(
+        "--min-align-ratio",
+        type=float,
+        default=1.35,
+        help="Exclude songs with onset correlation peak ratio below this threshold (0 to disable; default: 1.35).",
+    )
     args = parser.parse_args()
 
     build_cache(
@@ -335,6 +359,8 @@ def main() -> int:
         device=args.device,
         workers=args.workers,
         limit=args.limit,
+        max_align_lag_ms=args.max_align_lag_ms,
+        min_align_ratio=args.min_align_ratio,
     )
     return 0
 

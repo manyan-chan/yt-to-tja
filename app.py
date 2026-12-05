@@ -9,12 +9,14 @@ Launch:
 from __future__ import annotations
 
 import argparse
+import html
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
 import gradio as gr
 
-from yt_to_tja.config import CHART_STYLES, ChartConfig, DIFFICULTY_ORDER
+from yt_to_tja.config import ALL_DIFFICULTY_ORDER, CHART_STYLES, ChartConfig, DIFFICULTY_ORDER
+from yt_to_tja.evaluator import NamcoQualityReport, evaluate_tja_namco_quality
 from yt_to_tja.pipeline import run_pipeline
 from yt_to_tja.utils import DependencyError, check_ffmpeg, format_tja_offset
 from yt_to_tja.visualizer import render_tja_visual_preview
@@ -69,6 +71,25 @@ CUSTOM_CSS = """
     margin-top: 2px;
     color: #ffffff;
 }
+.rubric-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-radius: 10px;
+    margin-bottom: 8px;
+    font-family: sans-serif;
+}
+.rubric-pass {
+    background: #143322;
+    border: 1px solid #2ea043;
+    color: #d2f4dc;
+}
+.rubric-warn {
+    background: #3a2314;
+    border: 1px solid #d97706;
+    color: #fde68a;
+}
 """
 
 
@@ -82,10 +103,12 @@ def _render_metrics_html(
     duration: float,
     gogo_count: int,
 ) -> str:
+    safe_title = html.escape(title or "")
+    safe_artist = html.escape(artist or "")
     return (
         f"<div style='font-family:sans-serif;margin-bottom:6px;'>"
-        f"<div style='font-size:16px;font-weight:700;'>{title} "
-        f"<span style='font-weight:400;opacity:0.75;'>— {artist}</span></div></div>"
+        f"<div style='font-size:16px;font-weight:700;'>{safe_title} "
+        f"<span style='font-weight:400;opacity:0.75;'>— {safe_artist}</span></div></div>"
         "<div class='metric-grid'>"
         f"<div class='metric-card'><div class='metric-label'>Detected BPM</div><div class='metric-val'>{bpm:.2f}</div></div>"
         f"<div class='metric-card'><div class='metric-label'>TJA OFFSET</div><div class='metric-val'>{format_tja_offset(offset_sec)}s</div></div>"
@@ -93,6 +116,20 @@ def _render_metrics_html(
         f"<div class='metric-card'><div class='metric-label'>Demo Start</div><div class='metric-val'>{demo_start:.2f}s</div></div>"
         f"<div class='metric-card'><div class='metric-label'>Duration</div><div class='metric-val'>{duration:.1f}s</div></div>"
         f"<div class='metric-card'><div class='metric-label'>Go-Go Sections</div><div class='metric-val'>{gogo_count}</div></div>"
+        "</div>"
+    )
+
+
+def _render_rubric_html(report: NamcoQualityReport) -> str:
+    passed_cnt = sum(1 for c in report.checks if c.passed)
+    total_cnt = len(report.checks)
+    cls = "rubric-pass" if report.passed else "rubric-warn"
+    badge = "PASS" if report.passed else "NEEDS WORK"
+    return (
+        f"<div class='rubric-banner {cls}'>"
+        f"<div><strong>Namco Quality Rubric:</strong> {report.score:.1f} / 100 "
+        f"<span style='opacity:0.85;'>({passed_cnt}/{total_cnt} checks passed)</span></div>"
+        f"<div style='font-weight:700;letter-spacing:0.06em;'>{badge}</div>"
         "</div>"
     )
 
@@ -108,11 +145,14 @@ def _convert_handler(
     sensitivity: float,
     big_note_sensitivity: float,
     drumroll_sensitivity: float,
+    ml_temperature: float,
+    ml_model_path_str: str,
     bpm_override: Optional[float],
     offset_adjust: float,
     title_override: str,
     artist_override: str,
     genre: str,
+    cookies_from_browser: str,
     output_dir_str: str,
     progress: gr.Progress = gr.Progress(),
 ) -> Tuple[Any, ...]:
@@ -132,6 +172,14 @@ def _convert_handler(
     if bpm_override is not None and float(bpm_override) > 0:
         parsed_bpm = float(bpm_override)
 
+    ml_model_arg: Optional[Path] = None
+    if ml_model_path_str and ml_model_path_str.strip():
+        ml_model_arg = Path(ml_model_path_str.strip())
+
+    browser_arg = (cookies_from_browser or "").strip()
+    if browser_arg.lower() in ("", "none"):
+        browser_arg = None
+
     stem_mode = "fast" if "Fast" in (stem_mode_label or "") else "demucs"
     config = ChartConfig(
         difficulties=list(difficulties),
@@ -144,6 +192,8 @@ def _convert_handler(
         bpm_override=parsed_bpm,
         offset_adjust_sec=float(offset_adjust or 0.0),
         genre=(genre or "Variety").strip(),
+        ml_model_path=ml_model_arg,
+        ml_temperature=max(0.0, min(2.0, float(ml_temperature))),
     )
 
     def _on_progress(frac: float, msg: str) -> None:
@@ -157,6 +207,7 @@ def _convert_handler(
             config=config,
             title_override=title_override.strip() or None,
             artist_override=artist_override.strip() or None,
+            cookies_from_browser=browser_arg,
             create_zip=True,
             progress_callback=_on_progress,
         )
@@ -195,6 +246,19 @@ def _convert_handler(
         for st in result.course_stats
     ]
 
+    rubric_report = evaluate_tja_namco_quality(result.tja_content)
+    rubric_html = _render_rubric_html(rubric_report)
+    rubric_rows = [
+        [
+            chk.category,
+            chk.name,
+            "PASS" if chk.passed else "FAIL",
+            chk.value,
+            chk.target,
+        ]
+        for chk in rubric_report.checks
+    ]
+
     default_preview_course = "Oni" if "Oni" in [s.course for s in result.course_stats] else result.course_stats[-1].course
     lane_html = render_tja_visual_preview(result.tja_content, course=default_preview_course, max_measures=24)
 
@@ -204,7 +268,8 @@ def _convert_handler(
 
     status_msg = (
         f"Ready! Generated `{result.output_dir.name}` "
-        f"({len(result.course_stats)} courses, 44.1kHz stereo `audio.ogg` + OpenTaiko `chart.tja`)."
+        f"({len(result.course_stats)} courses, Namco Rubric **{rubric_report.score:.1f}/100**, "
+        f"44.1kHz stereo `audio.ogg` + OpenTaiko `chart.tja`)."
     )
 
     return (
@@ -216,6 +281,8 @@ def _convert_handler(
         lane_html,
         gr.update(choices=[s.course for s in result.course_stats], value=default_preview_course),
         stats_rows,
+        rubric_html,
+        rubric_rows,
         result.tja_content,
         result.tja_content,  # state copy for switching preview course
     )
@@ -245,7 +312,7 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
             """
             <div class="taiko-banner">
               <h1>🥁 YT-to-TJA — YouTube to Taiko no Tatsujin Chart Generator</h1>
-              <p>Convert any YouTube song into a playable OpenTaiko / TJAPlayer3 folder with 44.1 kHz stereo <code>audio.ogg</code> and Arcade-Fun multi-difficulty <code>chart.tja</code>.</p>
+              <p>Convert any YouTube song into a playable OpenTaiko / TJAPlayer3 folder with 44.1 kHz stereo <code>audio.ogg</code> and Arcade-Fun or ML Transformer multi-difficulty <code>chart.tja</code>.</p>
             </div>
             """
         )
@@ -272,9 +339,9 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                 )
 
                 difficulties = gr.CheckboxGroup(
-                    choices=list(DIFFICULTY_ORDER),
+                    choices=list(ALL_DIFFICULTY_ORDER),
                     value=list(DIFFICULTY_ORDER),
-                    label="Difficulties to Generate",
+                    label="Difficulties to Generate (incl. Edit / Ura Oni)",
                 )
 
                 with gr.Row():
@@ -294,6 +361,21 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                         value=True,
                         label="Auto Go-Go Time (#GOGOSTART)",
                         info="Highlights chorus / climax measures with Go-Go Time & dynamic density boost.",
+                    )
+
+                with gr.Row(visible=False) as ml_options_row:
+                    ml_temperature = gr.Slider(
+                        minimum=0.0,
+                        maximum=1.5,
+                        step=0.05,
+                        value=0.80,
+                        label="ML Sampling Temperature",
+                        info="Lower = safer/tighter; higher = more varied (default: 0.80).",
+                    )
+                    ml_model_path = gr.Textbox(
+                        label="ML Checkpoint Path (optional)",
+                        placeholder="models/taiko_transformer_best.pt",
+                        value="",
                     )
 
                 sensitivity = gr.Slider(
@@ -320,7 +402,7 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                         label="Drumroll Sensitivity (5 — 8)",
                     )
 
-                with gr.Accordion("Advanced Timing & Metadata Overrides", open=False):
+                with gr.Accordion("Advanced Timing, Auth & Metadata Overrides", open=False):
                     with gr.Row():
                         bpm_override = gr.Number(
                             label="Manual BPM Override (0 = Auto)",
@@ -337,7 +419,15 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                     with gr.Row():
                         title_override = gr.Textbox(label="Custom Song Title (optional)")
                         artist_override = gr.Textbox(label="Custom Artist / Subtitle (optional)")
-                    genre = gr.Textbox(label="Genre Header", value="Variety")
+                    with gr.Row():
+                        genre = gr.Textbox(label="Genre Header", value="Variety")
+                        cookies_from_browser = gr.Dropdown(
+                            choices=["None", "chrome", "edge", "firefox", "brave", "opera"],
+                            value="None",
+                            allow_custom_value=True,
+                            label="YouTube Cookies From Browser",
+                            info="Optional browser profile for age-restricted or login-gated YouTube videos.",
+                        )
 
                 generate_btn = gr.Button("Generate Playable Taiko Song Folder", variant="primary", size="lg")
                 status_md = gr.Markdown("Paste a YouTube link or upload audio, then click **Generate**.")
@@ -354,7 +444,7 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                     zip_download = gr.File(label="Download Playable Song Folder (.zip)", interactive=False)
 
                 preview_course = gr.Dropdown(
-                    choices=list(DIFFICULTY_ORDER),
+                    choices=list(ALL_DIFFICULTY_ORDER),
                     value="Oni",
                     label="Visual Lane Preview Course",
                 )
@@ -384,6 +474,18 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                     interactive=False,
                 )
 
+                with gr.Accordion("Namco Quality Rubric Audit (125-Song Benchmark)", open=True):
+                    rubric_html = gr.HTML(
+                        "<div style='padding:10px;border:1px dashed #45475a;border-radius:10px;color:#888;'>"
+                        "Automated Namco Quality Rubric score and pass/fail breakdown will appear after generation."
+                        "</div>"
+                    )
+                    rubric_table = gr.Dataframe(
+                        headers=["Category", "Check", "Status", "Measured", "Target"],
+                        label="Rubric Checks",
+                        interactive=False,
+                    )
+
                 with gr.Accordion("Generated chart.tja Preview", open=False):
                     tja_code = gr.Code(label="chart.tja", language=None, lines=22)
 
@@ -393,10 +495,19 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                 gr.update(visible=(mode == "Local Audio File")),
             )
 
+        def _toggle_ml_options(style: str):
+            return gr.update(visible=(style == "ML Transformer"))
+
         source_mode.change(
             fn=_toggle_source,
             inputs=[source_mode],
             outputs=[youtube_url, local_audio],
+        )
+
+        chart_style.change(
+            fn=_toggle_ml_options,
+            inputs=[chart_style],
+            outputs=[ml_options_row],
         )
 
         generate_btn.click(
@@ -412,11 +523,14 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                 sensitivity,
                 big_note_sensitivity,
                 drumroll_sensitivity,
+                ml_temperature,
+                ml_model_path,
                 bpm_override,
                 offset_adjust,
                 title_override,
                 artist_override,
                 genre,
+                cookies_from_browser,
                 output_dir_state,
             ],
             outputs=[
@@ -428,6 +542,8 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                 lane_preview,
                 preview_course,
                 stats_table,
+                rubric_html,
+                rubric_table,
                 tja_code,
                 tja_state,
             ],

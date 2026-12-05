@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from yt_to_tja.config import ALL_DIFFICULTY_ORDER, CHART_STYLES, ChartConfig, DIFFICULTY_ORDER, STEM_MODES
+from yt_to_tja.evaluator import evaluate_tja_namco_quality
 from yt_to_tja.pipeline import run_pipeline
 from yt_to_tja.utils import DependencyError, format_tja_offset
 
@@ -144,6 +145,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip creating a .zip archive of the resulting song folder.",
     )
+    parser.add_argument(
+        "--eval",
+        dest="run_eval",
+        action="store_true",
+        help="Run the automated 125-song Namco Quality Rubric evaluator on the generated chart.tja.",
+    )
     return parser
 
 
@@ -218,6 +225,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"{st.big_don:>5} {st.big_ka:>5} {st.drumrolls:>5} {st.total_notes:>6} "
             f"{st.notes_per_second:>6.2f} {st.gogo_measures:>5} {st.pattern_clusters:>8}  {st.don_ka_ratio}"
         )
+
+    if args.run_eval:
+        report = evaluate_tja_namco_quality(result.tja_content)
+        passed_cnt = sum(1 for c in report.checks if c.passed)
+        status_txt = "PASS" if report.passed else "NEEDS WORK"
+        print(f"\n=== Namco Quality Rubric: {report.score:.1f}/100 ({status_txt}, {passed_cnt}/{len(report.checks)} checks) ===")
+        for chk in report.checks:
+            mark = "PASS" if chk.passed else "FAIL"
+            print(f"  [{mark}] {chk.category:<18} | {chk.name:<38} | {chk.value:<18} (target: {chk.target})")
 
     return 0
 
