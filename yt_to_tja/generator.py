@@ -367,6 +367,7 @@ def _assemble_course_from_masks(
     #    - Syncopated 8th off-beat accents ONLY when followed by genuine >=1.0-beat breathing space (NEVER inside 10201020!)
     #    - Strict per-course Big-Note budget cap (~13% Easy, ~10% Normal, ~7% Hard, ~5% Oni, ~3.5% Edit) + 1-bar cooldown!
     big_landmarks_out: set[int] = set()
+    climax_big_groups: Dict[int, List[int]] = {}
     if config.big_note_sensitivity > 0.01:
         placed_indices = [i for i, ch in enumerate(grid) if ch in ("1", "2")]
         if placed_indices:
@@ -419,6 +420,8 @@ def _assemble_course_from_masks(
         def _window_allows_bigs(m_idx: int, add_n: int) -> bool:
             if big_counts_bar[m_idx] + add_n > 2:
                 return False
+            if num_measures <= 4:
+                return sum(big_counts_bar) + add_n <= 4
             for w_s in range(max(0, m_idx - 3), min(num_measures - 3, m_idx + 1)):
                 w_sum = sum(big_counts_bar[w_s : w_s + 4])
                 if w_sum + add_n > 4:
@@ -477,6 +480,10 @@ def _assemble_course_from_masks(
                     for idx in upgrade_targets:
                         grid[idx] = big_ch
                         big_landmarks_out.add(idx)
+                    if len(upgrade_targets) >= 2:
+                        grp = list(upgrade_targets)
+                        for idx in grp:
+                            climax_big_groups[idx] = grp
                     big_counts_bar[m] += len(upgrade_targets)
                     total_big_placed += len(upgrade_targets)
                     climax_big_measures.add(m)
@@ -588,16 +595,20 @@ def _assemble_course_from_masks(
                 for ci in c_run:
                     cl16_fin[ci] = list(c_run)
 
-        # Pass 1: cap alternating D-K-D-K chains (dt <= 4 steps = 1.0 beat)
+        # Pass 1: cap alternating D-K-D-K chains (dt <= 4 steps = 1.0 beat, reset across rolls)
         cur_alt_f = 1
         for k_i in range(1, len(hit_all_16)):
             ip, ic = hit_all_16[k_i - 1], hit_all_16[k_i]
+            has_roll_gap = any(grid[q] in "56789" for q in range(ip + 1, ic))
             cp, cc = _col16(grid[ip]), _col16(grid[ic])
-            if cc != cp and (ic - ip) <= 4:
+            if cc != cp and (ic - ip) <= 4 and not has_roll_gap:
                 cur_alt_f += 1
                 if cur_alt_f > alt_cap_fin:
                     if preset.name == "Hard" and ic in cl16_fin:
                         for ci in cl16_fin[ic]:
+                            _set_col16(ci, cp)
+                    elif ic in climax_big_groups:
+                        for ci in climax_big_groups[ic]:
                             _set_col16(ci, cp)
                     else:
                         _set_col16(ic, cp)
@@ -605,23 +616,30 @@ def _assemble_course_from_masks(
             else:
                 cur_alt_f = 1
 
-        # Pass 2: cap monochrome runs (dt <= 16 steps = 4.0 beats, matching evaluator)
+        # Pass 2: cap monochrome runs (dt <= 16 steps = 4.0 beats, reset across rolls)
         cur_same_f = 1
         for k_i in range(1, len(hit_all_16)):
             ip, ic = hit_all_16[k_i - 1], hit_all_16[k_i]
+            has_roll_gap = any(grid[q] in "56789" for q in range(ip + 1, ic))
             cp, cc = _col16(grid[ip]), _col16(grid[ic])
-            if cc == cp and (ic - ip) <= 16:
+            if cc == cp and (ic - ip) <= 16 and not has_roll_gap:
                 cur_same_f += 1
                 if cur_same_f > same_cap_fin:
                     opp_c = "K" if cp == "D" else "D"
-                    # Prefer flipping a non-Beat-1 hit; flip whole cluster on Hard
+                    # Prefer flipping a non-Beat-1 hit; flip whole cluster on Hard or whole climax Big-Note pair
                     target_idx = ic if (ic % subdivisions) != 0 else ip
                     if preset.name == "Hard" and target_idx in cl16_fin:
                         for ci in cl16_fin[target_idx]:
                             _set_col16(ci, opp_c)
+                        cur_same_f = 1
+                    elif target_idx in climax_big_groups:
+                        grp = climax_big_groups[target_idx]
+                        for ci in grp:
+                            _set_col16(ci, opp_c)
+                        cur_same_f = 2 if (target_idx == ic and ip in grp) else 1
                     else:
                         _set_col16(target_idx, opp_c)
-                    cur_same_f = 1
+                        cur_same_f = 1
             else:
                 cur_same_f = 1
 

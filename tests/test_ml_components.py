@@ -844,6 +844,17 @@ def test_reconcile_ml_course_suite_ratios_gogo_lift_quiet_intro_and_finale():
     assert 0.28 <= n_n / o_n <= 0.54
     assert 0.16 <= e_n / o_n <= 0.36
 
+    # Normal must NOT leak long consecutive 8th-note streams during suite reconciliation
+    n_hits = np.where((suite["Normal"] >= TOK_DON) & (suite["Normal"] <= TOK_BIG_KA))[0]
+    max_n_8th = cur_n_8th = 1 if len(n_hits) > 0 else 0
+    for k in range(1, len(n_hits)):
+        if int(n_hits[k] - n_hits[k - 1]) == 6:
+            cur_n_8th += 1
+            max_n_8th = max(max_n_8th, cur_n_8th)
+        else:
+            cur_n_8th = 1
+    assert max_n_8th <= 4, f"Normal suite reconciliation leaked an {max_n_8th}-note 8th stream"
+
     # Every course preserves a Finale Big Note (3 or 4)
     for cname, arr in suite.items():
         nz = np.where((arr != TOK_EMPTY) & (arr != TOK_ROLL_CONT))[0]
@@ -854,6 +865,65 @@ def test_reconcile_ml_course_suite_ratios_gogo_lift_quiet_intro_and_finale():
     assert adj["Easy"] < adj["Normal"] < adj["Hard"] < adj["Oni"]
     adj_ov = enforce_monotonic_course_levels({"Easy": 3, "Normal": 5, "Hard": 7, "Oni": 7}, {"Oni": 7})
     assert adj_ov["Oni"] == 7 and adj_ov["Hard"] == 6
+
+
+def test_polish_pass3b_live_odd_ratio_and_normal_8th_chain_cap():
+    from yt_to_tja.ml.polish import _find_16th_clusters, _run_light_safety_cleanup
+
+    # 1. Pass 3b updates odd_cnt / total_cnt live and stops once odd_ratio >= 0.86
+    nm = 24
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, 144:192] = 0.6
+    feats[:, -4] = 0.7
+    feats[:, -3] = 0.6
+    feats[:, -1] = 0.4
+    cfg = ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.0, big_note_sensitivity=0.0)
+
+    oni_raw = np.zeros(T, dtype=np.int64)
+    # 14 odd 3-note clusters (bars 0..13) + 5 even 2-note clusters (bars 14..18) => 14/19 = 0.737 < 0.75
+    for m in range(14):
+        b = m * 48
+        oni_raw[b + 0] = TOK_DON
+        oni_raw[b + 3] = TOK_DON
+        oni_raw[b + 6] = TOK_KA
+        oni_raw[b + 24] = TOK_DON
+    for m in range(14, 19):
+        b = m * 48
+        oni_raw[b + 0] = TOK_DON
+        oni_raw[b + 3] = TOK_KA
+        oni_raw[b + 24] = TOK_DON
+    # Quiet anchor on bar 19 so finale isn't inside the even clusters
+    oni_raw[19 * 48] = TOK_DON
+
+    pol = _polish_ml_course_tokens(oni_raw, "Oni", nm, feats, [], cfg)
+    cls = _find_16th_clusters(pol)
+    odd_c = sum(1 for cl in cls if len(cl) % 2 == 1)
+    even_c = len(cls) - odd_c
+    # After extending 3 of the 5 even clusters, odd_ratio hits 17/19 = 0.895 >= 0.86 -> last 2 even clusters stay untouched!
+    assert odd_c / float(len(cls)) >= 0.86
+    assert even_c == 2, f"Pass 3b over-edited trailing even clusters (expected 2 left, got {even_c})"
+
+    # 2. _run_light_safety_cleanup caps a pre-existing Normal 8th-note stream to <= 4 while keeping finale Big Don
+    norm = np.zeros(4 * 48, dtype=np.int64)
+    for k in range(10):
+        norm[k * 6] = TOK_DON if k % 2 == 0 else TOK_KA
+    norm[3 * 48] = TOK_BIG_DON
+    rms_t = np.full(len(norm), 0.5, dtype=np.float32)
+    low_t = np.full(len(norm), 0.6, dtype=np.float32)
+    high_t = np.full(len(norm), 0.4, dtype=np.float32)
+    _run_light_safety_cleanup(norm, "Normal", 4, rms_t, low_t, high_t)
+
+    nh = np.where((norm >= TOK_DON) & (norm <= TOK_BIG_KA))[0]
+    max_8 = cur_8 = 1
+    for k in range(1, len(nh)):
+        if int(nh[k] - nh[k - 1]) == 6:
+            cur_8 += 1
+            max_8 = max(max_8, cur_8)
+        else:
+            cur_8 = 1
+    assert max_8 <= 4, f"_run_light_safety_cleanup left a {max_8}-note 8th chain on Normal"
+    assert int(norm[nh[-1]]) == TOK_BIG_DON
 
 
 

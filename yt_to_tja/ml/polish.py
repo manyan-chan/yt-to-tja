@@ -437,9 +437,16 @@ def _polish_ml_course_tokens(
         gogo_set = {m for s_m, e_m in gogo_ranges for m in range(s_m, e_m + 1)}
         clusters = _find_16th_clusters(out)
         if clusters:
-            odd_ratio = sum(1 for cl in clusters if len(cl) % 2 == 1) / float(len(clusters))
+            odd_cnt = sum(1 for cl in clusters if len(cl) % 2 == 1)
+            total_cnt = len(clusters)
+            odd_ratio = odd_cnt / float(total_cnt)
             if odd_ratio < 0.86:
                 for cl in clusters:
+                    if total_cnt <= 0:
+                        break
+                    odd_ratio = odd_cnt / float(total_cnt)
+                    if odd_ratio >= 0.86:
+                        break
                     if len(cl) == 2:
                         t0, t1 = cl[0], cl[1]
                         t2 = t1 + 3
@@ -457,14 +464,18 @@ def _polish_ml_course_tokens(
                             c0 = _color_of(int(out[t0]))
                             c2 = 1 if (c0 == 0 and float(high_t[t2]) >= float(low_t[t2])) else (1 - c0)
                             out[t2] = TOK_DON if c2 == 0 else TOK_KA
+                            odd_cnt += 1
                         elif (t1 % 6) != 0 and out[t1] not in (TOK_BIG_DON, TOK_BIG_KA) and float(flux[t1]) < 0.90 * float(flux[t0]):
                             out[t1] = TOK_EMPTY
+                            total_cnt -= 1
                         elif (t0 % 6) != 0 and out[t0] not in (TOK_BIG_DON, TOK_BIG_KA) and (t0 % ticks_per_meas) != 0:
                             # Off-8th leading pickup into an 8th note: trim the weaker off-16th when odd_ratio is low
                             if odd_ratio < 0.78:
                                 out[t0] = TOK_EMPTY
+                                total_cnt -= 1
                         elif (t1 % 6) != 0 and out[t1] not in (TOK_BIG_DON, TOK_BIG_KA) and odd_ratio < 0.75:
                             out[t1] = TOK_EMPTY
+                            total_cnt -= 1
                     elif len(cl) in (4, 6) and odd_ratio < 0.78:
                         # Turn even 4/6-note 16th runs into authentic 5/7-note compounds or crisp 3/5-note bursts
                         t_first, t_last = cl[0], cl[-1]
@@ -480,10 +491,13 @@ def _polish_ml_course_tokens(
                             c_prev = _color_of(int(out[t_last]))
                             c_ext = 1 - c_prev if (len(cl) >= 4 and _color_of(int(out[cl[-2]])) == c_prev) else c_prev
                             out[t_ext] = TOK_DON if c_ext == 0 else TOK_KA
+                            odd_cnt += 1
                         elif (t_last % 6) != 0 and out[t_last] not in (TOK_BIG_DON, TOK_BIG_KA):
                             out[t_last] = TOK_EMPTY
+                            odd_cnt += 1
                         elif (t_first % 6) != 0 and (t_first % ticks_per_meas) != 0 and out[t_first] not in (TOK_BIG_DON, TOK_BIG_KA):
                             out[t_first] = TOK_EMPTY
+                            odd_cnt += 1
 
         # 3c. Balance Oni 16th-note same-color chunking:
         #     - If too monochromatic (>34% mono clusters), diversify into DDK/DKK/KKD/DDKDD compounds.
@@ -1122,8 +1136,9 @@ def _can_insert_clean_hit(
     t: int,
     min_spacing: int,
     min_roll_clear: int,
+    max_8th_chain: int = 0,
 ) -> bool:
-    """Return True if inserting a regular hit at tick `t` preserves spacing, Big-Note, and roll safety."""
+    """Return True if inserting a regular hit at tick `t` preserves spacing, Big-Note, roll, and 8th-chain safety."""
     T = len(arr)
     if t < 0 or t >= T or arr[t] != TOK_EMPTY or roll_mask[t]:
         return False
@@ -1147,7 +1162,75 @@ def _can_insert_clean_hit(
         last_t = int(nz[-1])
         if arr[last_t] in (TOK_BIG_DON, TOK_BIG_KA) and 0 < (last_t - t) < 6:
             return False
+    # Optional consecutive 8th-note chain cap (prevents running 8th streams on Normal)
+    if max_8th_chain > 0:
+        chain_len = 1
+        k = t - 6
+        while k >= 0 and _is_hit(int(arr[k])) and not np.any(roll_mask[k + 1 : k + 6]):
+            chain_len += 1
+            k -= 6
+        k = t + 6
+        while k < T and _is_hit(int(arr[k])) and not np.any(roll_mask[k - 5 : k]):
+            chain_len += 1
+            k += 6
+        if chain_len > max_8th_chain:
+            return False
     return True
+
+
+def _enrich_sparse_nongogo_bars(
+    arr: np.ndarray,
+    num_measures: int,
+    gogo_set: set[int],
+    bar_rms: np.ndarray,
+    med_bar_rms: float,
+    flux: np.ndarray,
+    low_t: np.ndarray,
+    high_t: np.ndarray,
+    end_tick: int,
+    ticks_per_meas: int = 48,
+    trigger_lift: float = 1.44,
+    target_lift: float = 1.40,
+) -> bool:
+    """Enrich sparse active non-Go-Go bars on audio peaks when Oni/Edit Go-Go lift is excessive."""
+    lift, _, gg_b, _, ng_b = _compute_course_gogo_lift(arr, num_measures, gogo_set, ticks_per_meas)
+    if gg_b < 2 or ng_b < 2 or lift <= trigger_lift:
+        return False
+    T = len(arr)
+    roll_mask = _build_roll_mask(arr)
+    cands_ng: List[Tuple[int, float, int]] = []
+    for m_i in range(num_measures):
+        if m_i in gogo_set:
+            continue
+        s_t = m_i * ticks_per_meas
+        e_t = min(T, end_tick, s_t + ticks_per_meas)
+        if s_t >= e_t or np.any(roll_mask[s_t:e_t]):
+            continue
+        seg = arr[s_t:e_t]
+        h_cnt = int(np.sum((seg >= TOK_DON) & (seg <= TOK_BIG_KA)))
+        # Only enrich active non-Go-Go bars that are sparse (1..5 hits) and carry real audio energy
+        if h_cnt == 0 or h_cnt > 5:
+            continue
+        if med_bar_rms > 1e-4 and float(bar_rms[m_i]) < 0.28 * med_bar_rms:
+            continue
+        for ti in range(s_t, e_t, 6):
+            if arr[ti] != TOK_EMPTY:
+                continue
+            if not _can_insert_clean_hit(arr, roll_mask, ti, min_spacing=6, min_roll_clear=6):
+                continue
+            cands_ng.append((1 if (ti % 12) == 0 else 0, float(flux[ti]), ti))
+    cands_ng.sort(reverse=True)
+    changed = False
+    for _, _, ti in cands_ng:
+        lift, _, _, _, _ = _compute_course_gogo_lift(arr, num_measures, gogo_set, ticks_per_meas)
+        if lift <= target_lift:
+            break
+        if not _can_insert_clean_hit(arr, roll_mask, ti, min_spacing=6, min_roll_clear=6):
+            continue
+        col = 0 if (ti % ticks_per_meas) == 0 else (1 if float(high_t[ti]) > float(low_t[ti]) else 0)
+        arr[ti] = TOK_DON if col == 0 else TOK_KA
+        changed = True
+    return changed
 
 
 def _run_light_safety_cleanup(
@@ -1159,11 +1242,44 @@ def _run_light_safety_cleanup(
     high_t: np.ndarray,
     ticks_per_meas: int = 48,
 ) -> None:
-    """Re-verify Beat-1 Don, Big-Note clearance/caps, monochrome runs, and anti-ping-pong after suite edits."""
+    """Re-verify Normal 8th-chain cap, Beat-1 Don, Big-Note clearance/caps, monochrome runs, and anti-ping-pong."""
     T = len(out)
     big_cap = {"Easy": 0.20, "Normal": 0.14, "Hard": 0.10, "Oni": 0.08, "Edit": 0.06}.get(diff_name, 0.08)
     alt_cap = {"Easy": 5, "Normal": 5, "Hard": 6, "Oni": 7, "Edit": 9}.get(diff_name, 7)
     same_cap = {"Easy": 10, "Normal": 9, "Hard": 8, "Oni": 7, "Edit": 7}.get(diff_name, 8)
+
+    # Normal 8th-note chain safety cap (<= 4 consecutive 8th-note hits)
+    if diff_name == "Normal":
+        roll_mask_n = _build_roll_mask(out)
+        hit_idx_n = np.where((out >= TOK_DON) & (out <= TOK_BIG_KA))[0]
+        if len(hit_idx_n) > 4:
+            last_h = int(hit_idx_n[-1])
+            chain: List[int] = [int(hit_idx_n[0])]
+            for k in range(1, len(hit_idx_n)):
+                tp, tc = int(hit_idx_n[k - 1]), int(hit_idx_n[k])
+                if (tc - tp) == 6 and not np.any(roll_mask_n[tp + 1 : tc]):
+                    chain.append(tc)
+                else:
+                    chain = [tc]
+                if len(chain) > 4:
+                    drop_cands = [
+                        t_c
+                        for t_c in reversed(chain[1:])
+                        if t_c != last_h
+                        and (t_c % ticks_per_meas) != 0
+                        and out[t_c] not in (TOK_BIG_DON, TOK_BIG_KA)
+                    ]
+                    if drop_cands:
+                        drop_cands.sort(
+                            key=lambda t_c: (
+                                0 if (t_c % 12) == 6 else 1,
+                                float(rms_t[t_c]) if t_c < len(rms_t) else 0.0,
+                            )
+                        )
+                        drop_t = drop_cands[0]
+                        out[drop_t] = TOK_EMPTY
+                        idx_d = chain.index(drop_t)
+                        chain = chain[idx_d + 1 :]
 
     _enforce_big_note_clearance_and_budget(out, diff_name, big_cap, rms_t, ticks_per_meas)
 
@@ -1320,13 +1436,14 @@ def _reconcile_ml_course_suite(
                 is_en = cname in ("Easy", "Normal")
                 min_sp = 12 if cname == "Easy" else 6
                 min_rc = 12 if is_en else 6
+                max_8th_intro = 3 if cname == "Normal" else 0
                 budget_per_bar = intro_budgets.get(cname, 2)
                 for m_i in intro_active_bars:
                     b_start = m_i * ticks_per_meas
                     # Prefer Beat 1 Don + strongest quarter/8th vocal flux peaks
                     grid_offs = (0, 12, 24, 36) if is_en else (0, 6, 12, 18, 24, 30, 36, 42)
                     placed = 0
-                    if _can_insert_clean_hit(arr, roll_mask, b_start, min_sp, min_rc) and float(rms_t[b_start]) >= 0.18 * med_active_rms:
+                    if _can_insert_clean_hit(arr, roll_mask, b_start, min_sp, min_rc, max_8th_chain=max_8th_intro) and float(rms_t[b_start]) >= 0.18 * med_active_rms:
                         arr[b_start] = TOK_DON
                         placed += 1
                     rem_offs = sorted(
@@ -1338,7 +1455,7 @@ def _reconcile_ml_course_suite(
                         if placed >= budget_per_bar:
                             break
                         t_pos = b_start + off
-                        if t_pos < T and float(rms_t[t_pos]) >= 0.18 * med_active_rms and _can_insert_clean_hit(arr, roll_mask, t_pos, min_sp, min_rc):
+                        if t_pos < T and float(rms_t[t_pos]) >= 0.18 * med_active_rms and _can_insert_clean_hit(arr, roll_mask, t_pos, min_sp, min_rc, max_8th_chain=max_8th_intro):
                             col = 1 if (off in (24, 36) and float(high_t[t_pos]) > float(low_t[t_pos]) and cname != "Easy") else 0
                             arr[t_pos] = TOK_KA if col == 1 else TOK_DON
                             placed += 1
@@ -1424,16 +1541,18 @@ def _reconcile_ml_course_suite(
                         continue
                     if not (_is_hit(int(src_arr[ti])) or _is_hit(int(oni_a[ti]))):
                         continue
-                    if not _can_insert_clean_hit(n_arr, n_roll, ti, min_spacing=6, min_roll_clear=12):
-                        continue
                     in_gg = 1 if (ti // ticks_per_meas) in gogo_set else 0
+                    n_8th_cap = 4 if in_gg else 3
+                    if not _can_insert_clean_hit(n_arr, n_roll, ti, min_spacing=6, min_roll_clear=12, max_8th_chain=n_8th_cap):
+                        continue
                     is_q = 1 if (ti % 12) == 0 else 0
                     cands_add.append((in_gg, is_q, float(flux[ti]), ti))
                 cands_add.sort(reverse=True)
-                for _, _, _, ti in cands_add:
+                for in_gg, _, _, ti in cands_add:
                     if n_cnt >= min_n:
                         break
-                    if not _can_insert_clean_hit(n_arr, n_roll, ti, min_spacing=6, min_roll_clear=12):
+                    n_8th_cap = 4 if in_gg else 3
+                    if not _can_insert_clean_hit(n_arr, n_roll, ti, min_spacing=6, min_roll_clear=12, max_8th_chain=n_8th_cap):
                         continue
                     src_tk = int(src_arr[ti]) if _is_hit(int(src_arr[ti])) else int(oni_a[ti])
                     col = 0 if (ti % ticks_per_meas) == 0 else _color_of(src_tk)
@@ -1504,42 +1623,21 @@ def _reconcile_ml_course_suite(
 
     # Finalize Oni Go-Go lift first so cross-difficulty ratios calibrate against Oni's final note count
     oni_arr = polished_map.get("Oni")
+    med_bar_rms = float(np.median(bar_rms[bar_rms > 1e-4])) if np.any(bar_rms > 1e-4) else 0.0
     if gogo_set and num_measures >= 24 and oni_arr is not None:
-        med_bar_rms_pre = float(np.median(bar_rms[bar_rms > 1e-4])) if np.any(bar_rms > 1e-4) else 0.0
-        lift_o, _, gg_b, _, ng_b = _compute_course_gogo_lift(oni_arr, num_measures, gogo_set, ticks_per_meas)
-        if gg_b >= 2 and ng_b >= 2 and lift_o > 1.44:
-            o_roll = _build_roll_mask(oni_arr)
-            o_end = finale_ticks.get("Oni", T)
-            cands_ng_pre: List[Tuple[int, float, int]] = []
-            for m_i in range(num_measures):
-                if m_i in gogo_set:
-                    continue
-                s_t = m_i * ticks_per_meas
-                e_t = min(T, o_end, s_t + ticks_per_meas)
-                if s_t >= e_t or np.any(o_roll[s_t:e_t]):
-                    continue
-                seg = oni_arr[s_t:e_t]
-                h_cnt = int(np.sum((seg >= TOK_DON) & (seg <= TOK_BIG_KA)))
-                if h_cnt == 0 or h_cnt > 5:
-                    continue
-                if med_bar_rms_pre > 1e-4 and float(bar_rms[m_i]) < 0.28 * med_bar_rms_pre:
-                    continue
-                for ti in range(s_t, e_t, 6):
-                    if oni_arr[ti] != TOK_EMPTY:
-                        continue
-                    if not _can_insert_clean_hit(oni_arr, o_roll, ti, min_spacing=6, min_roll_clear=6):
-                        continue
-                    cands_ng_pre.append((1 if (ti % 12) == 0 else 0, float(flux[ti]), ti))
-            cands_ng_pre.sort(reverse=True)
-            for _, _, ti in cands_ng_pre:
-                lift_o, _, _, _, _ = _compute_course_gogo_lift(oni_arr, num_measures, gogo_set, ticks_per_meas)
-                if lift_o <= 1.40:
-                    break
-                if not _can_insert_clean_hit(oni_arr, o_roll, ti, min_spacing=6, min_roll_clear=6):
-                    continue
-                col = 0 if (ti % ticks_per_meas) == 0 else (1 if float(high_t[ti]) > float(low_t[ti]) else 0)
-                oni_arr[ti] = TOK_DON if col == 0 else TOK_KA
-                modified.add("Oni")
+        if _enrich_sparse_nongogo_bars(
+            oni_arr,
+            num_measures,
+            gogo_set,
+            bar_rms,
+            med_bar_rms,
+            flux,
+            low_t,
+            high_t,
+            finale_ticks.get("Oni", T),
+            ticks_per_meas=ticks_per_meas,
+        ):
+            modified.add("Oni")
 
     _enforce_ratio_bounds()
 
@@ -1547,7 +1645,6 @@ def _reconcile_ml_course_suite(
     # 3. Go-Go NPS Lift Bounds (>= 1.07x on all courses; <= 1.44x on Oni/Edit)
     # ------------------------------------------------------------------
     if gogo_set and num_measures >= 24:
-        med_bar_rms = float(np.median(bar_rms[bar_rms > 1e-4])) if np.any(bar_rms > 1e-4) else 0.0
         for cname in ordered_difficulties:
             arr = polished_map[cname]
             lift, gg_hits, gg_bars, ng_hits, ng_bars = _compute_course_gogo_lift(arr, num_measures, gogo_set, ticks_per_meas)
@@ -1557,6 +1654,7 @@ def _reconcile_ml_course_suite(
             is_en = cname in ("Easy", "Normal")
             min_sp = 12 if cname == "Easy" else 6
             min_rc = 12 if is_en else 6
+            max_8th_gg = 4 if cname == "Normal" else 0
 
             # 3a. Lift too low (< 1.07x): enrich Go-Go bars on high-flux quarter/8th beats (before finale!)
             if lift < 1.07:
@@ -1575,7 +1673,7 @@ def _reconcile_ml_course_suite(
                     for ti in range(s_t, e_t, step_stride):
                         if arr[ti] != TOK_EMPTY:
                             continue
-                        if not _can_insert_clean_hit(arr, roll_mask, ti, min_sp, min_rc):
+                        if not _can_insert_clean_hit(arr, roll_mask, ti, min_sp, min_rc, max_8th_chain=max_8th_gg):
                             continue
                         in_src = 1 if (src_next is not None and _is_hit(int(src_next[ti]))) else 0
                         cands_gg.append((in_src, float(flux[ti]), ti))
@@ -1584,7 +1682,7 @@ def _reconcile_ml_course_suite(
                     lift, _, _, _, _ = _compute_course_gogo_lift(arr, num_measures, gogo_set, ticks_per_meas)
                     if lift >= 1.09:
                         break
-                    if not _can_insert_clean_hit(arr, roll_mask, ti, min_sp, min_rc):
+                    if not _can_insert_clean_hit(arr, roll_mask, ti, min_sp, min_rc, max_8th_chain=max_8th_gg):
                         continue
                     if src_next is not None and _is_hit(int(src_next[ti])):
                         col = 0 if (ti % ticks_per_meas) == 0 else _color_of(int(src_next[ti]))
@@ -1595,40 +1693,18 @@ def _reconcile_ml_course_suite(
 
             # 3b. Oni/Edit lift too high (> 1.44x): enrich sparse active non-Go-Go bars on audio peaks
             if cname in ("Oni", "Edit") and lift > 1.44:
-                c_end = finale_ticks.get(cname, T)
-                cands_ng: List[Tuple[int, float, int]] = []
-                for m_i in range(num_measures):
-                    if m_i in gogo_set:
-                        continue
-                    s_t = m_i * ticks_per_meas
-                    e_t = min(T, c_end, s_t + ticks_per_meas)
-                    if s_t >= e_t:
-                        continue
-                    seg = arr[s_t:e_t]
-                    if np.any(roll_mask[s_t:e_t]):
-                        continue
-                    h_cnt = int(np.sum((seg >= TOK_DON) & (seg <= TOK_BIG_KA)))
-                    # Only enrich active non-Go-Go bars that are sparse (1..5 hits) and carry real audio energy
-                    if h_cnt == 0 or h_cnt > 5:
-                        continue
-                    if med_bar_rms > 1e-4 and float(bar_rms[m_i]) < 0.28 * med_bar_rms:
-                        continue
-                    for ti in range(s_t, e_t, 6):
-                        if arr[ti] != TOK_EMPTY:
-                            continue
-                        if not _can_insert_clean_hit(arr, roll_mask, ti, min_spacing=6, min_roll_clear=6):
-                            continue
-                        is_q = 1 if (ti % 12) == 0 else 0
-                        cands_ng.append((is_q, float(flux[ti]), ti))
-                cands_ng.sort(reverse=True)
-                for _, _, ti in cands_ng:
-                    lift, _, _, _, _ = _compute_course_gogo_lift(arr, num_measures, gogo_set, ticks_per_meas)
-                    if lift <= 1.40:
-                        break
-                    if not _can_insert_clean_hit(arr, roll_mask, ti, min_spacing=6, min_roll_clear=6):
-                        continue
-                    col = 0 if (ti % ticks_per_meas) == 0 else (1 if float(high_t[ti]) > float(low_t[ti]) else 0)
-                    arr[ti] = TOK_DON if col == 0 else TOK_KA
+                if _enrich_sparse_nongogo_bars(
+                    arr,
+                    num_measures,
+                    gogo_set,
+                    bar_rms,
+                    med_bar_rms,
+                    flux,
+                    low_t,
+                    high_t,
+                    finale_ticks.get(cname, T),
+                    ticks_per_meas=ticks_per_meas,
+                ):
                     modified.add(cname)
 
     # Re-check cross-difficulty note ratios after Go-Go lift edits (ensures Hard/Oni <= 0.74 etc.)

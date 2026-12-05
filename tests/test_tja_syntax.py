@@ -1691,6 +1691,128 @@ def test_procedural_gogo_cap_trims_instead_of_dropping_chorus():
     assert any(e >= 30 for _, e in gogo_ranges), f"Expected vocal chorus Go-Go coverage, got {gogo_ranges}"
 
 
+def test_procedural_pass5c_preserves_climax_big_pair_roll_breaks_and_short_clip_cap(monkeypatch):
+    """Pass 5c resets monochrome runs across rolls, preserves Pass 5a climax Big-Note pairs, and Pass 5a caps <4-bar clips."""
+    import numpy as np
+    from yt_to_tja.config import DEFAULT_DIFFICULTY_PRESETS
+    from yt_to_tja.generator import _assemble_course_from_masks
+
+    # Isolate Pass 4b / 5a / 5c from Viterbi's Beat-4 Ka heuristic so exact monochrome boundaries trigger Pass 5c
+    monkeypatch.setattr("yt_to_tja.generator._optimize_colors_viterbi_and_motifs", lambda *a, **kw: 0)
+
+    # 1. Climax Big-Note pair (3000000030000000) hit by Pass 5c monochrome cap must stay same-color (4..4)
+    nm = 6
+    analysis = _make_synthetic_analysis(num_measures=nm, bpm=140.0, first_beat_sec=0.5)
+    analysis.gogo_ranges = [(4, 5)]
+    analysis.measure_energies = [0.75] * nm
+    for s in analysis.steps:
+        s.spectral_centroid = 500.0
+        s.high_low_ratio = 0.05
+        s.onset_strength = 6.0
+        s.rms = 0.75
+
+    # Normal same_cap_fin=12: 11 Dons in bars 0..2 + Beat 1 Don & Beat 3 Ka in bar 3 (so Pass 4b sees <=12 Dons).
+    # Pass 5a unifies bar 3's [step 0, step 8] into Big Dons '3' & '3' (13 consecutive Dons -> triggers Pass 5c right on step 8!).
+    masks_climax = [
+        "1000100010001000",  # 4 hits
+        "1000100010001000",  # 8 hits
+        "1000100010000000",  # 11 hits
+        "1000000010000000",  # pre-Go-Go bar 3: Pass 5a upgrades steps 0 & 8 to same-color Big Notes (#12, #13)
+        "1000000010000000",
+        "1000000000000000",
+    ]
+    cfg = ChartConfig(difficulties=["Normal"], drumroll_sensitivity=0.0, big_note_sensitivity=0.9)
+    raw_ka = [-0.8] * len(analysis.steps)
+    raw_ka[3 * 16 + 8] = 0.95
+    raw_ka[4 * 16 + 8] = 0.95
+    lines, _, _, _ = _assemble_course_from_masks(
+        analysis=analysis,
+        preset=DEFAULT_DIFFICULTY_PRESETS["Normal"],
+        config=cfg,
+        measure_masks=masks_climax,
+        roll_events=[],
+        balloon_counts=[],
+        blocked_indices=set(),
+        raw_ka_scores=raw_ka,
+        centroid_thresh=1500.0,
+        bandwidth_thresh=1400.0,
+        hlr_thresh=0.3,
+        onsets_arr=np.array([6.0]),
+        rms_floor=0.05,
+        gogo_ranges=[(4, 5)],
+        gogo_measure_set={4, 5},
+    )
+    meas_lines = [ln[:-1] for ln in lines if ln.endswith(",")]
+    bar3 = meas_lines[3]
+    bigs_bar3 = [ch for ch in bar3 if ch in ("3", "4")]
+    assert len(bigs_bar3) == 2, f"Expected 2 climax Big Notes on pre-Go-Go bar 3, got {bar3!r}"
+    assert bigs_bar3 == ["4", "4"], f"Pass 5c should flip the whole climax Big-Note pair to '4'/'4', got {bar3!r}"
+
+    # 2. Drumroll between two monochrome Don groups (within <=16 steps) resets the run in Pass 5c
+    nm_r = 7
+    an_r = _make_synthetic_analysis(num_measures=nm_r, bpm=140.0, first_beat_sec=0.5)
+    an_r.gogo_ranges = []
+    an_r.measure_energies = [0.6] * nm_r
+    for s in an_r.steps:
+        s.spectral_centroid = 500.0
+        s.high_low_ratio = 0.05
+        s.onset_strength = 6.0
+        s.rms = 0.70
+    # 6 Kas in bars 0..1 (satisfies Normal's ~29% Ka target so don_bias stays near 0), then 8 Dons in bars 2..3
+    # (last at step 60), roll in bar 4 steps 64..70, then 8 Dons starting at step 76 (gap 76 - 60 == 16 <= 16!).
+    # Each side has 8 Dons (<=12), combined 16 > 12 -> Pass 5c must reset across the roll and NOT flip post-roll Dons!
+    masks_roll = [
+        "1000100010001000",  # bar 0: 4 Kas
+        "1000100000000000",  # bar 1: 2 Kas
+        "1000100010001000",  # bar 2: 4 Dons
+        "1000100010001000",  # bar 3: 4 Dons (last at step 60)
+        "0000000000001000",  # bar 4: roll 64..70, then Don at step 76
+        "1000100010001000",  # bar 5: 4 Dons
+        "1000100010000000",  # bar 6: 3 Dons
+    ]
+    raw_ka_r = [-0.95] * len(an_r.steps)
+    for k_pos in (0, 4, 8, 12, 16, 20):
+        raw_ka_r[k_pos] = 0.95
+    roll_ev = [(4 * 16, 4 * 16 + 6, "5")]
+    blocked_r = set(range(4 * 16, 4 * 16 + 7))
+    lines_r, _, _, _ = _assemble_course_from_masks(
+        analysis=an_r,
+        preset=DEFAULT_DIFFICULTY_PRESETS["Normal"],
+        config=ChartConfig(difficulties=["Normal"], drumroll_sensitivity=0.5, big_note_sensitivity=0.0),
+        measure_masks=masks_roll,
+        roll_events=roll_ev,
+        balloon_counts=[],
+        blocked_indices=blocked_r,
+        raw_ka_scores=raw_ka_r,
+        centroid_thresh=1500.0,
+        bandwidth_thresh=1400.0,
+        hlr_thresh=0.3,
+        onsets_arr=np.array([6.0]),
+        rms_floor=0.05,
+        gogo_ranges=[],
+        gogo_measure_set=set(),
+    )
+    meas_r = [ln[:-1] for ln in lines_r if ln.endswith(",")]
+    # Bars 5 and 6 (after the roll) must remain all Don ('1'), never flipped by Pass 5c across the roll!
+    assert "2" not in meas_r[5] and "2" not in meas_r[6], (
+        f"Pass 5c failed to reset monochrome count across drumroll: {meas_r}"
+    )
+
+    # 3. Short clip (< 4 measures) obeys the 4-bar Big-Note cap (<= 4 big notes total) even in Pass 5a/5b
+    monkeypatch.undo()
+    an_short = _make_synthetic_analysis(num_measures=3, bpm=140.0, first_beat_sec=0.5)
+    an_short.gogo_ranges = [(1, 2)]
+    an_short.measure_energies = [0.95, 0.95, 0.95]
+    tja_short, stats_short = generate_tja(
+        SongMetadata(title="Short Clip Big Cap", artist="Tester"),
+        an_short,
+        ChartConfig(difficulties=["Normal", "Oni"], drumroll_sensitivity=0.0, big_note_sensitivity=1.0),
+    )
+    assert validate_tja(tja_short) == []
+    for st in stats_short:
+        assert st.big_don + st.big_ka <= 4, f"{st.course} exceeded 4-bar Big-Note cap on 3-bar clip: {st}"
+
+
 
 
 
