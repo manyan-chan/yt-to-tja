@@ -475,12 +475,15 @@ class TaikoChartTransformer(nn.Module):
         alt_chain = [0] * B
         same_color_chain = [0] * B
         run16_len = [0] * B
+        run8_len = [0] * B
+        no_breath_hits = [0] * B
 
-        # Anti-repetition tracking across completed 48-tick measures (catches 1-bar and 2-bar loops)
+        # Phrase-aware repetition tracking across completed 48-tick measures
         completed_bars: List[List[List[int]]] = [[] for _ in range(B)]
         cur_bar: List[List[int]] = [[] for _ in range(B)]
         rep_ref_bar: List[Optional[List[int]]] = [None] * B
         rep_penalty = [0.0] * B
+        rep_tail_only = [False] * B
 
         tib_cpu = tick_in_beat.detach().cpu().tolist()
         cid_cpu = course_id.detach().cpu().tolist()
@@ -488,13 +491,13 @@ class TaikoChartTransformer(nn.Module):
         gogo_cpu = gogo_tick_mask.detach().cpu().tolist() if gogo_tick_mask is not None else None
 
         # Course-indexed Taiko ergonomics: (Easy, Normal, Hard, Oni, Edit)
-        alt_caps = (5, 5, 6, 7, 9)
-        same_caps = (10, 9, 8, 7, 7)                # Prevent monotonous 20-60 note solid-Don walls
+        alt_caps = (5, 5, 4, 7, 9)
+        same_caps = (10, 9, 10, 7, 7)               # Allow clean 8-10 note Hard grooves; prevent 20-60 note Don walls
         roll_cooldowns = (11, 11, 5, 5, 5)          # 11 -> >=12 ticks (1.0b); 5 -> >=6 ticks (0.5b)
         min_roll_spacing = (192, 192, 240, 240, 240)  # >= 4-5 measures between consecutive rolls/balloons
         max_roll_lens = (48, 48, 48, 48, 48)        # Cap single roll at 1 full bar (4 beats)
-        max_bar_repeats = (3, 2, 2, 2, 2)
-        gogo_density_boosts = (0.18, 0.28, 0.42, 0.24, 0.30)
+        max_bar_repeats = (3, 3, 3, 3, 3)           # Preserve A-A-A-B 4-bar phrasing before varying bar 4
+        gogo_density_boosts = (0.18, 0.24, 0.18, 0.24, 0.28)
 
         def _bars_similar(b1: List[int], b2: List[int]) -> bool:
             if b1 == b2:
@@ -516,6 +519,7 @@ class TaikoChartTransformer(nn.Module):
 
         for t in range(T):
             pos_in_bar = t % 48
+            cur_bar_idx = t // 48
             if ergonomic_constraints and t > 0 and pos_in_bar == 0:
                 for b in range(B):
                     if len(cur_bar[b]) == 48:
@@ -524,6 +528,7 @@ class TaikoChartTransformer(nn.Module):
                     bars = completed_bars[b]
                     rep_ref_bar[b] = None
                     rep_penalty[b] = 0.0
+                    rep_tail_only[b] = False
                     if not bars:
                         continue
                     cid = min(int(cid_cpu[b]), 4)
@@ -538,7 +543,7 @@ class TaikoChartTransformer(nn.Module):
                             streak1 += 1
                         else:
                             break
-                    # Detect 2-bar A-B-A-B loop streak
+                    # Detect 2-bar A-B-A-B-A-B loop streak (preserve clean 4-bar A-B-A-B!)
                     streak2 = 0
                     if len(bars) >= 4 and _bars_similar(bars[-1], bars[-3]) and _bars_similar(bars[-2], bars[-4]):
                         streak2 = 2
@@ -547,19 +552,22 @@ class TaikoChartTransformer(nn.Module):
                             streak2 += 1
                             idx_k -= 2
 
-                    # Also catch A-A-A-B-A-A-A-B motif lock-in across the last 8 bars
-                    recent_matches = sum(1 for bk in bars[-8:] if _bars_similar(bk, last_b))
-
                     thresh = max_bar_repeats[cid]
-                    if streak1 >= thresh:
+                    if streak1 >= thresh + 1:
+                        # Genuinely stuck 4+ identical bar loop -> gently vary
                         rep_ref_bar[b] = last_b
-                        rep_penalty[b] = min(2.8, 1.0 + 0.48 * (streak1 - thresh + 1))
-                    elif streak2 >= 2:
+                        rep_penalty[b] = min(2.2, 0.9 + 0.40 * (streak1 - thresh))
+                        rep_tail_only[b] = False
+                    elif streak1 == thresh and (cur_bar_idx % 4 == 3):
+                        # Natural A-A-A-B turnaround: keep beats 1-2 cohesive, invite cadence fill on beats 3-4
+                        rep_ref_bar[b] = last_b
+                        rep_penalty[b] = 1.15
+                        rep_tail_only[b] = True
+                    elif streak2 >= 3:
+                        # 6+ bar A-B-A-B-A-B lock-in -> invite turnaround on beats 3-4
                         rep_ref_bar[b] = bars[-2]
-                        rep_penalty[b] = min(2.6, 1.0 + 0.50 * (streak2 - 1))
-                    elif recent_matches >= 3:
-                        rep_ref_bar[b] = last_b
-                        rep_penalty[b] = min(2.5, 0.9 + 0.45 * (recent_matches - 2))
+                        rep_penalty[b] = min(2.0, 0.95 + 0.40 * (streak2 - 2))
+                        rep_tail_only[b] = True
 
             x = enc_out[:, t : t + 1, :] + self.tok_emb(prev_tok).unsqueeze(1) + cond
             for li, blk in enumerate(self.dec_blocks):
@@ -640,37 +648,53 @@ class TaikoChartTransformer(nn.Module):
                             if same_color_chain[b] >= s_cap + 2 and pos_in_bar != 0:
                                 logits[b, same_toks[0]] = neg_inf
                                 logits[b, same_toks[1]] = neg_inf
-                                logits[b, opp_toks[0]] += 1.2
+                                logits[b, opp_toks[0]] += 1.0
                             elif same_color_chain[b] >= s_cap:
-                                logits[b, same_toks[0]] -= 3.6
-                                logits[b, same_toks[1]] -= 3.6
-                                if pos_in_bar != 0:
-                                    logits[b, opp_toks[0]] += 1.0
+                                logits[b, same_toks[0]] -= 3.2
+                                logits[b, same_toks[1]] -= 3.2
+                                if pos_in_bar != 0 and cid != 2:
+                                    logits[b, opp_toks[0]] += 0.8
                             elif same_color_chain[b] == s_cap - 1:
-                                logits[b, same_toks[0]] -= 1.6
-                                logits[b, same_toks[1]] -= 1.6
-                            elif same_color_chain[b] == s_cap - 2:
-                                logits[b, same_toks[0]] -= 0.7
-                                logits[b, same_toks[1]] -= 0.7
+                                logits[b, same_toks[0]] -= 1.2
+                                logits[b, same_toks[1]] -= 1.2
 
-                        # 2. Hard 16th-note single-color & 3-note max cluster discipline
-                        if cid == 2 and gap == 3:
-                            if run16_len[b] >= 3:
-                                logits[b, TOK_DON : TOK_BIG_KA + 1] = neg_inf
-                            elif last_color[b] != -1:
-                                opp_toks = (TOK_KA, TOK_BIG_KA) if last_color[b] == 0 else (TOK_DON, TOK_BIG_DON)
-                                logits[b, opp_toks[0]] = neg_inf
-                                logits[b, opp_toks[1]] = neg_inf
-                                # In Go-Go, encourage completing crisp 3-note single-color 16th bursts (111 / 222)
-                                if (
-                                    gogo_cpu is not None
-                                    and gogo_cpu[t]
-                                    and tib % 3 == 0
-                                    and run16_len[b] in (1, 2)
-                                ):
-                                    same_tk = TOK_DON if last_color[b] == 0 else TOK_KA
-                                    if float(logits[b, same_tk].item()) > float(logits[b, TOK_EMPTY].item()) - 1.4:
-                                        logits[b, same_tk] += 0.45 if run16_len[b] == 2 else 0.28
+                        # 2. Hard 16th-note single-color & 3-note max cluster discipline + rhythmic contrast
+                        if cid == 2:
+                            if gap == 3:
+                                if run16_len[b] >= 3:
+                                    logits[b, TOK_DON : TOK_BIG_KA + 1] = neg_inf
+                                elif last_color[b] != -1:
+                                    opp_toks = (TOK_KA, TOK_BIG_KA) if last_color[b] == 0 else (TOK_DON, TOK_BIG_DON)
+                                    logits[b, opp_toks[0]] = neg_inf
+                                    logits[b, opp_toks[1]] = neg_inf
+                                    # Encourage crisp 3-note single-color 16th bursts (111 / 222) in Go-Go
+                                    # and on phrase turnaround bars for authentic Namco Hard texture
+                                    in_gg_h = bool(gogo_cpu is not None and gogo_cpu[t])
+                                    is_turn_h = (cur_bar_idx % 4 == 3) and (pos_in_bar >= 24)
+                                    if (in_gg_h or is_turn_h) and tib % 3 == 0 and run16_len[b] in (1, 2):
+                                        same_tk = TOK_DON if last_color[b] == 0 else TOK_KA
+                                        if float(logits[b, same_tk].item()) > float(logits[b, TOK_EMPTY].item()) - 1.35:
+                                            logits[b, same_tk] += 0.50 if run16_len[b] == 2 else 0.30
+
+                            # 2a. Hard breathing cadences & anti-dull-8th-chain phrasing:
+                            #     Prevents 40-bar relentless 8th-note marathons; invites clean phrase-end
+                            #     breaths (like Dragoon's 11223000 / 11210000) and syncopated rests.
+                            if no_breath_hits[b] >= 24 and (cur_bar_idx % 4 == 3) and pos_in_bar >= 24:
+                                over = no_breath_hits[b] - 24
+                                breath_boost = min(3.4, 1.5 + 0.08 * over)
+                                if pos_in_bar >= 30:
+                                    logits[b, TOK_EMPTY] += breath_boost
+                                    if no_breath_hits[b] >= 44:
+                                        logits[b, TOK_DON : TOK_BIG_KA + 1] -= 2.4
+                                elif pos_in_bar == 24:
+                                    # Invite a clean Beat-3 resolution note before the breath tail
+                                    logits[b, TOK_EMPTY] += 0.35 * breath_boost
+                            elif no_breath_hits[b] >= 36 and (cur_bar_idx % 2 == 1) and pos_in_bar >= 30:
+                                logits[b, TOK_EMPTY] += min(3.0, 1.4 + 0.07 * (no_breath_hits[b] - 36))
+
+                            # Break monotonous nonstop 8th-note chaining (>10 consecutive 8ths) on off-beats
+                            if run8_len[b] >= 10 and pos_in_bar in (18, 30, 42):
+                                logits[b, TOK_EMPTY] += min(1.8, 0.75 + 0.14 * (run8_len[b] - 10))
 
                         # 2b. Oni/Edit complex compound stream encouragement (unlocks official Lv8-10 5/7/9+ patterns!)
                         if cid >= 3 and gap == 3 and tib % 3 == 0:
@@ -732,20 +756,14 @@ class TaikoChartTransformer(nn.Module):
                                 logits[b, TOK_BIG_DON] -= 1.2
                                 logits[b, TOK_BIG_KA] -= 1.2
 
-                        # 4. Anti-measure-repetition nudge on clean musical grid positions
-                        #    (also dampens roll tokens equally so repetition relief never spills into roll spam)
+                        # 4. Phrase-aware repetition relief (NEVER penalize TOK_EMPTY rests!)
                         ref_bar = rep_ref_bar[b]
                         if ref_bar is not None and rep_penalty[b] > 0.0:
-                            ref_tk = ref_bar[pos_in_bar]
-                            if 1 <= ref_tk <= 4:
-                                logits[b, ref_tk] -= rep_penalty[b]
-                                logits[b, TOK_ROLL_START : TOK_BALLOON_START + 1] -= rep_penalty[b]
-                            elif ref_tk == TOK_EMPTY:
-                                if (cid == 0 and pos_in_bar in (0, 12, 24, 36)) or (
-                                    cid == 1 and pos_in_bar % 6 == 0
-                                ) or (cid >= 2 and pos_in_bar % 6 == 0):
-                                    logits[b, TOK_EMPTY] -= rep_penalty[b] * 0.55
-                                    logits[b, TOK_ROLL_START : TOK_BALLOON_START + 1] -= rep_penalty[b] * 0.55
+                            if (not rep_tail_only[b]) or pos_in_bar >= 24:
+                                ref_tk = ref_bar[pos_in_bar]
+                                if 1 <= ref_tk <= 4:
+                                    logits[b, ref_tk] -= rep_penalty[b]
+                                    logits[b, TOK_ROLL_START : TOK_BALLOON_START + 1] -= rep_penalty[b]
 
             if temperature <= 1e-4:
                 next_tok = torch.argmax(logits, dim=-1)
@@ -783,6 +801,8 @@ class TaikoChartTransformer(nn.Module):
                         alt_chain[b] = 0
                         same_color_chain[b] = 0
                         run16_len[b] = 0
+                        run8_len[b] = 0
+                        no_breath_hits[b] = 0
                     else:
                         roll_len[b] += 1
                 else:
@@ -799,6 +819,8 @@ class TaikoChartTransformer(nn.Module):
                         alt_chain[b] = 0
                         same_color_chain[b] = 0
                         run16_len[b] = 0
+                        run8_len[b] = 0
+                        no_breath_hits[b] = 0
                     elif tk in (TOK_DON, TOK_KA, TOK_BIG_DON, TOK_BIG_KA):
                         col = 0 if tk in (TOK_DON, TOK_BIG_DON) else 1
                         gap = t - last_hit_tick[b]
@@ -814,6 +836,14 @@ class TaikoChartTransformer(nn.Module):
                             run16_len[b] += 1
                         else:
                             run16_len[b] = 1
+                        if gap == 6:
+                            run8_len[b] += 1
+                        else:
+                            run8_len[b] = 1
+                        if last_color[b] != -1 and gap < 18:
+                            no_breath_hits[b] += 1
+                        else:
+                            no_breath_hits[b] = 1
                         last_color[b] = col
                         last_hit_tick[b] = t
                         if tk in (TOK_BIG_DON, TOK_BIG_KA):

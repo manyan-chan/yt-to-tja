@@ -459,7 +459,7 @@ def _infer_ml_conditioning_level(
     delta = bpm_bonus + flux_score + genre_bonus + sens_bonus
 
     if diff_name == "Hard":
-        return int(np.clip(round(base + 0.80 * delta), 5, 8))
+        return int(np.clip(round(base + 0.55 * delta), 5, 8))
     if diff_name == "Oni":
         return int(np.clip(round(base + delta), 7, 10))
     if diff_name == "Edit":

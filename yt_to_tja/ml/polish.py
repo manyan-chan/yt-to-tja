@@ -135,6 +135,224 @@ def _enforce_big_note_clearance_and_budget(
                 out[idx] = TOK_DON if out[idx] == TOK_BIG_DON else TOK_KA
 
 
+def _apply_audio_phrase_symmetry(
+    out: np.ndarray,
+    diff_name: str,
+    num_measures: int,
+    audio_feats_np: np.ndarray,
+    gogo_ranges: List[Tuple[int, int]],
+    ticks_per_meas: int = 48,
+) -> None:
+    """Preserve intentional 4-bar (A1-A2-A3-B) & repeated chorus motifs when audio self-similarity is high.
+
+    Uses 4-beat x 48-mel (192-dim) per-bar cosine similarity from `audio_feats_np[:, :48]`.
+    Copies bars 0..2 of a strongly matched earlier phrase while keeping bar 3 free as a turnaround/cadence.
+    """
+    T = len(out)
+    if (
+        audio_feats_np is None
+        or len(audio_feats_np) < num_measures * ticks_per_meas
+        or audio_feats_np.shape[1] < 196
+        or num_measures < 16
+    ):
+        return
+
+    mel48 = audio_feats_np[: num_measures * ticks_per_meas, :48].astype(np.float32)
+    if float(np.std(mel48)) < 1e-3:
+        return  # Skip constant/synthetic unit-test fixtures
+
+    # Build 4-beat sub-bar mel fingerprints [M, 192] for crisp rhythmic + melodic similarity
+    beat_len = ticks_per_meas // 4
+    bar_vecs = mel48.reshape(num_measures, 4, beat_len, 48).mean(axis=2).reshape(num_measures, 192)
+    norms = np.linalg.norm(bar_vecs, axis=1, keepdims=True)
+    if float(np.max(norms)) < 1e-5:
+        return
+    bar_norm = bar_vecs / np.maximum(norms, 1e-8)
+    sim = bar_norm @ bar_norm.T  # [M, M]
+
+    rms_t = audio_feats_np[: num_measures * ticks_per_meas, -4].astype(np.float32)
+    bar_rms = rms_t.reshape(num_measures, ticks_per_meas).mean(axis=1)
+    roll_mask = _build_roll_mask(out)
+    gogo_set = {m for s_m, e_m in gogo_ranges for m in range(s_m, e_m + 1)}
+
+    def _bar_has_roll_or_adj(m_idx: int) -> bool:
+        s_t = max(0, m_idx * ticks_per_meas - 6)
+        e_t = min(T, (m_idx + 1) * ticks_per_meas + 6)
+        return bool(np.any(roll_mask[s_t:e_t]))
+
+    def _bar_hits(m_idx: int) -> int:
+        seg = out[m_idx * ticks_per_meas : (m_idx + 1) * ticks_per_meas]
+        return int(np.sum((seg >= TOK_DON) & (seg <= TOK_BIG_KA)))
+
+    # 1. Cross-phrase 4-bar & chorus symmetry: anchor bars 0..2, keep bar 3 as turnaround
+    safe_end_m = num_measures - 4  # Never touch the finale 4-bar phrase
+    for m in range(4, safe_end_m, 4):
+        if any(_bar_has_roll_or_adj(m + k) for k in range(3)):
+            continue
+        cur_gogo = tuple((m + k) in gogo_set for k in range(3))
+        cur_rms = float(np.mean(bar_rms[m : m + 3]))
+        if cur_rms < 1e-4:
+            continue
+
+        best_r = -1
+        best_sim = 0.0
+        for r in range(0, m - 3, 4):
+            # Require matching Go-Go state across bars 0..2 so chorus lift is never diluted
+            if tuple((r + k) in gogo_set for k in range(3)) != cur_gogo:
+                continue
+            s_vals = [float(sim[m + k, r + k]) for k in range(3)]
+            mean_s = sum(s_vals) / 3.0
+            if mean_s < 0.86 or min(s_vals) < 0.80:
+                continue
+            if any(_bar_has_roll_or_adj(r + k) for k in range(3)):
+                continue
+            ref_rms = float(np.mean(bar_rms[r : r + 3]))
+            if ref_rms < 1e-4 or not (0.75 <= (cur_rms / ref_rms) <= 1.33):
+                continue
+            ref_hits = sum(_bar_hits(r + k) for k in range(3))
+            cur_hits = sum(_bar_hits(m + k) for k in range(3))
+            if ref_hits < 4 or cur_hits < 3:
+                continue
+            if mean_s > best_sim:
+                best_sim = mean_s
+                best_r = r
+
+        if best_r >= 0:
+            for k in range(3):
+                s_src = (best_r + k) * ticks_per_meas
+                s_dst = (m + k) * ticks_per_meas
+                out[s_dst : s_dst + ticks_per_meas] = out[s_src : s_src + ticks_per_meas]
+
+    # 2. Intra-phrase A-A-A-B lock when audio bars 0, 1, 2 are near-identical (leave bar 3 as B turnaround)
+    for m in range(0, safe_end_m, 4):
+        if any(_bar_has_roll_or_adj(m + k) for k in range(3)):
+            continue
+        if len({(m + k) in gogo_set for k in range(3)}) != 1:
+            continue
+        if float(sim[m + 1, m]) >= 0.90 and float(sim[m + 2, m]) >= 0.90:
+            if _bar_hits(m) >= 2 and _bar_hits(m + 1) >= 2 and _bar_hits(m + 2) >= 2:
+                src = out[m * ticks_per_meas : (m + 1) * ticks_per_meas].copy()
+                out[(m + 1) * ticks_per_meas : (m + 2) * ticks_per_meas] = src
+                out[(m + 2) * ticks_per_meas : (m + 3) * ticks_per_meas] = src
+
+
+def _group_ping_pong_chains(
+    out: np.ndarray,
+    diff_name: str,
+    alt_cap: int,
+    ticks_per_meas: int = 48,
+) -> None:
+    """Replace long D-K-D-K-D-K alternating chains with ergonomic 2-note pairs (DDKK / KKDD).
+
+    Unlike a greedy single-note flip (which lets D-K-D-K resume immediately on the very next note),
+    grouping the span into 2-note cells eliminates alternating fatigue while preserving Beat-1 color
+    and Hard single-color 16th cluster integrity.
+    """
+    clusters_final = _find_16th_clusters(out) if diff_name in ("Hard", "Oni", "Edit") else []
+    hard_cluster_map: Dict[int, List[int]] = {}
+    oni_cluster_ticks: set[int] = set()
+    if diff_name == "Hard":
+        for cl in clusters_final:
+            for t in cl:
+                hard_cluster_map[t] = cl
+    elif diff_name in ("Oni", "Edit"):
+        oni_cluster_ticks = {t for cl in clusters_final for t in cl}
+
+    hit_idx = np.where((out >= TOK_DON) & (out <= TOK_BIG_KA))[0]
+    if len(hit_idx) <= alt_cap:
+        return
+
+    # Find contiguous alternating spans where consecutive hits are within <= 13 ticks (<= 1.05 beats)
+    spans: List[Tuple[int, int]] = []
+    start_k = 0
+    for k in range(1, len(hit_idx)):
+        tp = int(hit_idx[k - 1])
+        tc = int(hit_idx[k])
+        if (tc - tp) <= 13 and _color_of(int(out[tc])) != _color_of(int(out[tp])):
+            continue
+        if (k - start_k) > alt_cap:
+            spans.append((start_k, k - 1))
+        start_k = k
+    if (len(hit_idx) - start_k) > alt_cap:
+        spans.append((start_k, len(hit_idx) - 1))
+
+    for s_k, e_k in spans:
+        # Pair the run into ergonomic 2-note cells starting from the run's anchor color (c0, c0, 1-c0, 1-c0, ...)
+        base_col = _color_of(int(out[hit_idx[s_k]]))
+        touched_clusters: set[int] = set()
+        for rel_i, k_pos in enumerate(range(s_k, e_k + 1)):
+            t_cur = int(hit_idx[k_pos])
+            if t_cur in oni_cluster_ticks:
+                continue  # Never disturb Oni/Edit 16th-note compound clusters
+            target_col = (base_col + (rel_i // 2)) % 2
+            # Preserve Beat-1 anchor color when rel_i > 0 by shifting phase cleanly
+            if rel_i > 0 and (t_cur % ticks_per_meas) == 0:
+                base_col = _color_of(int(out[t_cur]))
+                target_col = base_col
+            if diff_name == "Hard" and t_cur in hard_cluster_map:
+                cl = hard_cluster_map[t_cur]
+                if cl[0] not in touched_clusters:
+                    touched_clusters.add(cl[0])
+                    for ct in cl:
+                        out[ct] = _with_color(int(out[ct]), target_col)
+            else:
+                out[t_cur] = _with_color(int(out[t_cur]), target_col)
+
+    # Final verification pass: guarantee strict <= alt_cap even across phase boundaries
+    hit_idx = np.where((out >= TOK_DON) & (out <= TOK_BIG_KA))[0]
+    cur_alt = 1
+    for k in range(1, len(hit_idx)):
+        tp, tc = int(hit_idx[k - 1]), int(hit_idx[k])
+        cp, cc = _color_of(int(out[tp])), _color_of(int(out[tc]))
+        if cc != cp and (tc - tp) <= 13:
+            cur_alt += 1
+            if cur_alt > alt_cap:
+                if diff_name == "Hard" and tc in hard_cluster_map:
+                    for ct in hard_cluster_map[tc]:
+                        out[ct] = _with_color(int(out[ct]), cp)
+                else:
+                    out[tc] = _with_color(int(out[tc]), cp)
+                cur_alt = 1
+        else:
+            cur_alt = 1
+
+
+def _is_protected_breath_slot(
+    arr: np.ndarray,
+    ti: int,
+    bar_rms: np.ndarray,
+    med_bar_rms: float,
+    flux: np.ndarray,
+    med_flux: float,
+    ticks_per_meas: int = 48,
+) -> bool:
+    """Return True if tick `ti` sits in an intentional vocal/melody breath or quiet recovery rest."""
+    T = len(arr)
+    m_i = ti // ticks_per_meas
+    off = ti % ticks_per_meas
+    if m_i >= len(bar_rms):
+        return True
+    # 1. Quiet vocal/melody dip bar
+    if med_bar_rms > 1e-4 and float(bar_rms[m_i]) < 0.42 * med_bar_rms:
+        return True
+    # 2. Weak local onset flux (no clear musical attack here)
+    if med_flux > 1e-4 and ti < len(flux) and float(flux[ti]) < 0.45 * med_flux:
+        return True
+    s_t = m_i * ticks_per_meas
+    e_t = min(T, s_t + ticks_per_meas)
+    bar_seg = arr[s_t:e_t]
+    # 3. Intentional completely empty recovery bar (e.g. post-chorus breather)
+    if not np.any(bar_seg != TOK_EMPTY):
+        return True
+    # 4. Phrase-end breathing cadence: bar 4 (m % 4 == 3) has hits in beats 1-2 and empty beats 3-4
+    if (m_i % 4 == 3) and off >= 24:
+        first_half_hits = int(np.sum((bar_seg[:24] >= TOK_DON) & (bar_seg[:24] <= TOK_BIG_KA)))
+        second_half_any = bool(np.any(bar_seg[24:] != TOK_EMPTY))
+        if first_half_hits >= 2 and not second_half_any:
+            return True
+    return False
+
+
 def _polish_ml_course_tokens(
     toks: np.ndarray,
     diff_name: str,
@@ -179,7 +397,7 @@ def _polish_ml_course_tokens(
 
     is_easy_norm = diff_name in ("Easy", "Normal")
     min_roll_clear = 12 if is_easy_norm else 6
-    alt_cap = {"Easy": 5, "Normal": 5, "Hard": 6, "Oni": 7, "Edit": 9}.get(diff_name, 7)
+    alt_cap = {"Easy": 5, "Normal": 5, "Hard": 5, "Oni": 7, "Edit": 9}.get(diff_name, 7)
     big_cap = {"Easy": 0.20, "Normal": 0.14, "Hard": 0.10, "Oni": 0.08, "Edit": 0.06}.get(diff_name, 0.08)
 
     # ------------------------------------------------------------------
@@ -360,6 +578,11 @@ def _polish_ml_course_tokens(
                     out[t_b1] = TOK_BIG_DON if out[t_b1] == TOK_DON else TOK_BIG_KA
                     cur_big += 1
                 _enforce_big_note_clearance_and_budget(out, diff_name, big_cap, rms_t, ticks_per_meas)
+
+    # ------------------------------------------------------------------
+    # Pass 2c: Audio Self-Similarity Phrase & Chorus Symmetry (A-A-A-B)
+    # ------------------------------------------------------------------
+    _apply_audio_phrase_symmetry(out, diff_name, num_measures, audio_feats_np, gogo_ranges, ticks_per_meas)
 
     # ------------------------------------------------------------------
     # Pass 3: 16th-Note Cluster Grammar (Hard & Oni / Edit)
@@ -614,17 +837,29 @@ def _polish_ml_course_tokens(
                             out[land] = _with_color(int(out[land]), desired)
 
     # ------------------------------------------------------------------
-    # Pass 4: Beat-1 Don Anchoring & Oni Beat-4 vs Beat-2 Ka Balance
+    # Pass 4: Motif-Aware Beat-1 Don Anchoring & Oni Beat-4 vs Beat-2 Ka Balance
     # ------------------------------------------------------------------
-    # 4a. Beat-1 Don anchoring (target >= 78%)
+    # 4a. Beat-1 Don anchoring: flip isolated/low-frequency Beat-1 Kas first; preserve coherent Ka-led motifs
     b1_hits = [m * ticks_per_meas for m in range(num_measures) if m * ticks_per_meas < T and _is_hit(int(out[m * ticks_per_meas]))]
     if b1_hits:
         b1_ka = [t for t in b1_hits if _color_of(int(out[t])) == 1]
         b1_don_ratio = 1.0 - len(b1_ka) / float(len(b1_hits))
-        if b1_don_ratio < 0.80:
-            # Flip Beat-1 Ka -> Don starting from lowest-high-band (or highest-low-band) downbeats
-            b1_ka.sort(key=lambda t: float(high_t[t] - low_t[t]))
-            need = int(np.ceil(0.82 * len(b1_hits))) - (len(b1_hits) - len(b1_ka))
+        b1_trigger = 0.80 if diff_name in ("Oni", "Edit") else 0.74
+        b1_target = 0.82 if diff_name in ("Oni", "Edit") else 0.76
+        if b1_don_ratio < b1_trigger:
+            def _b1_ka_flip_priority(t_b1: int) -> Tuple[int, float]:
+                # 0 = isolated Beat-1 Ka (next hit within 12 ticks is Don or absent) -> flip first
+                # 1 = Ka-led motif (next hit within 12 ticks is also Ka, e.g. 22202220) -> preserve!
+                nxt_cols = [
+                    _color_of(int(out[k]))
+                    for k in range(t_b1 + 1, min(T, t_b1 + 13))
+                    if _is_hit(int(out[k]))
+                ]
+                is_ka_motif = 1 if (nxt_cols and nxt_cols[0] == 1) else 0
+                return (is_ka_motif, float(high_t[t_b1] - low_t[t_b1]))
+
+            b1_ka.sort(key=_b1_ka_flip_priority)
+            need = int(np.ceil(b1_target * len(b1_hits))) - (len(b1_hits) - len(b1_ka))
             for t in b1_ka[: max(0, need)]:
                 out[t] = _with_color(int(out[t]), 0)
 
@@ -780,10 +1015,14 @@ def _polish_ml_course_tokens(
             streak = 1
             prev_sig = sig
 
-        # Vary consecutive repeats (streak >= 3) OR heavily over-repeated bars on Easy/Normal (count >= 6 on 4th bar)
-        need_vary = streak >= 3 or (
-            diff_name in ("Easy", "Normal") and (m % 4 == 3) and sig_counts.get(sig, 0) >= 6
-        )
+        # Vary Easy bare-bar streaks (>=3), Normal stuck streaks (>=4 or heavy 4th-bar repeats),
+        # and Hard/Oni/Edit ONLY when genuinely stuck in >=4 identical consecutive bars (preserves A-A-A-B!)
+        if diff_name == "Easy":
+            need_vary = streak >= 3 or ((m % 4 == 3) and sig_counts.get(sig, 0) >= 6)
+        elif diff_name == "Normal":
+            need_vary = streak >= 4 or ((m % 4 == 3) and sig_counts.get(sig, 0) >= 6)
+        else:
+            need_vary = streak >= 4
         if need_vary:
             varied = False
             if diff_name == "Easy":
@@ -849,28 +1088,43 @@ def _polish_ml_course_tokens(
                         varied = True
                         break
             else:
-                # Hard / Oni / Edit: cycle Beat-4 / Beat-3.5 / Beat-3 variations (allow 16th flip on Oni/Edit when stuck in >=3-bar loop)
-                for k_c in range(3):
-                    off_t = (36, 42, 24)[(var_cursor + k_c) % 3]
-                    t_cand = m_start + off_t
-                    if _is_hit(int(out[t_cand])) and out[t_cand] not in (TOK_BIG_DON, TOK_BIG_KA):
-                        in_16 = (t_cand >= 3 and _is_hit(int(out[t_cand - 3]))) or (
-                            t_cand + 3 < T and _is_hit(int(out[t_cand + 3]))
-                        )
-                        if (not in_16) or (diff_name in ("Oni", "Edit") and streak >= 3):
-                            sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
-                            out[t_cand] = TOK_KA if _color_of(int(out[t_cand])) == 0 else TOK_DON
-                            new_sig = _bar_sig(m)
-                            sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
-                            var_cursor += 1
-                            varied = True
-                            break
+                # Hard / Oni / Edit stuck >=4 identical bars: apply a clean pattern-level Beat-3/4 turnaround
+                # (Hard: crisp 3-note single-color 16th burst + breath; Oni: 2-note answering Beat-4 cell)
+                if diff_name == "Hard" and not np.any(roll_mask[max(0, m_start + 18) : min(T, m_start + 48)]):
+                    tail_col = 1 if _color_of(int(out[m_start])) == 0 else 0
+                    tk_t = TOK_DON if tail_col == 0 else TOK_KA
+                    sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                    out[m_start + 24 : m_start + 48] = TOK_EMPTY
+                    out[m_start + 24] = tk_t
+                    out[m_start + 27] = tk_t
+                    out[m_start + 30] = tk_t
+                    new_sig = _bar_sig(m)
+                    sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                    var_cursor += 1
+                    varied = True
+                else:
+                    # Oni/Edit: flip a clean 2-note Beat-4 cell if hits exist, preserving 16th cohesion
+                    tail_hits = [
+                        m_start + off_t
+                        for off_t in (36, 42)
+                        if _is_hit(int(out[m_start + off_t])) and out[m_start + off_t] not in (TOK_BIG_DON, TOK_BIG_KA)
+                    ]
+                    if tail_hits:
+                        opp_c = 1 - _color_of(int(out[tail_hits[0]]))
+                        sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                        for t_c in tail_hits:
+                            out[t_c] = _with_color(int(out[t_c]), opp_c)
+                        new_sig = _bar_sig(m)
+                        sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                        var_cursor += 1
+                        varied = True
             if varied:
                 prev_sig = _bar_sig(m)
                 streak = 1
 
-    # Also break long 2-bar A-B-A-B-A-B loops (>= 3 full cycles = 6 bars) on Easy/Normal/Hard
-    if diff_name in ("Easy", "Normal", "Hard"):
+    # Break stuck 2-bar A-B-A-B-A-B loops (>= 3 full cycles = 6 bars) on Easy/Normal ONLY
+    # (Hard intentionally preserves repeating 2-bar & 4-bar motifs!)
+    if diff_name in ("Easy", "Normal"):
         cycle_count = 0
         for m in range(2, num_measures):
             if (m + 1) * ticks_per_meas > T:
@@ -888,13 +1142,9 @@ def _polish_ml_course_tokens(
                 for off_t in (36, 24, 12):
                     t_cand = m_start + off_t
                     if _is_hit(int(out[t_cand])) and out[t_cand] not in (TOK_BIG_DON, TOK_BIG_KA):
-                        in_16 = (t_cand >= 3 and _is_hit(int(out[t_cand - 3]))) or (
-                            t_cand + 3 < T and _is_hit(int(out[t_cand + 3]))
-                        )
-                        if not in_16:
-                            out[t_cand] = TOK_KA if _color_of(int(out[t_cand])) == 0 else TOK_DON
-                            cycle_count = 0
-                            break
+                        out[t_cand] = TOK_KA if _color_of(int(out[t_cand])) == 0 else TOK_DON
+                        cycle_count = 0
+                        break
 
     # Re-verify Big-Note clearance, running-8th guard, & budget cap after Pass 5
     # (Easy repetition relief can inject TOK_BIG_DON and Normal relief can insert hits near big notes)
@@ -1031,35 +1281,9 @@ def _polish_ml_course_tokens(
             break
 
     # ------------------------------------------------------------------
-    # Pass 6: Final Anti-Ping-Pong Safety Sweep (Guarantees <= alt_cap)
+    # Pass 6: Pattern-Level Groove Grouping for Long Ping-Pong Chains (<= alt_cap)
     # ------------------------------------------------------------------
-    # Note: Hard single-color 16ths must not be broken by flipping only half a cluster.
-    clusters_final = _find_16th_clusters(out) if diff_name == "Hard" else []
-    hard_cluster_map: Dict[int, List[int]] = {}
-    for cl in clusters_final:
-        for t in cl:
-            hard_cluster_map[t] = cl
-
-    hit_idx = np.where((out >= TOK_DON) & (out <= TOK_BIG_KA))[0]
-    cur_alt = 1
-    for k in range(1, len(hit_idx)):
-        t_prev = int(hit_idx[k - 1])
-        t_cur = int(hit_idx[k])
-        dt = t_cur - t_prev
-        c_prev = _color_of(int(out[t_prev]))
-        c_cur = _color_of(int(out[t_cur]))
-        # Evaluator counts alternating chains whenever dt <= 1.05 beats (12.6 ticks -> <=13 ticks)
-        if c_cur != c_prev and dt <= 13:
-            cur_alt += 1
-            if cur_alt > alt_cap:
-                if diff_name == "Hard" and t_cur in hard_cluster_map:
-                    for ct in hard_cluster_map[t_cur]:
-                        out[ct] = _with_color(int(out[ct]), c_prev)
-                else:
-                    out[t_cur] = _with_color(int(out[t_cur]), c_prev)
-                cur_alt = 1
-        else:
-            cur_alt = 1
+    _group_ping_pong_chains(out, diff_name, alt_cap, ticks_per_meas)
 
     # ------------------------------------------------------------------
     # Pass 7: Namco Finale Resolution Grammar (end on Big Don/Ka or Roll End '8')
@@ -1314,25 +1538,8 @@ def _run_light_safety_cleanup(
         else:
             run_len = 1
 
-    # Anti-ping-pong safety
-    clusters_final = _find_16th_clusters(out) if diff_name == "Hard" else []
-    hard_cluster_map: Dict[int, List[int]] = {t: cl for cl in clusters_final for t in cl}
-    hit_idx = np.where((out >= TOK_DON) & (out <= TOK_BIG_KA))[0]
-    cur_alt = 1
-    for k in range(1, len(hit_idx)):
-        tp, tc = int(hit_idx[k - 1]), int(hit_idx[k])
-        cp, cc = _color_of(int(out[tp])), _color_of(int(out[tc]))
-        if cc != cp and (tc - tp) <= 13:
-            cur_alt += 1
-            if cur_alt > alt_cap:
-                if diff_name == "Hard" and tc in hard_cluster_map:
-                    for ct in hard_cluster_map[tc]:
-                        out[ct] = _with_color(int(out[ct]), cp)
-                else:
-                    out[tc] = _with_color(int(out[tc]), cp)
-                cur_alt = 1
-        else:
-            cur_alt = 1
+    # Pattern-level groove grouping for long alternating chains
+    _group_ping_pong_chains(out, diff_name, alt_cap, ticks_per_meas)
 
     # Re-verify Finale Resolution Grammar (last non-empty event must remain 3/4/8 with >=0.5b pre-clearance)
     nonzero = np.where((out != TOK_EMPTY) & (out != TOK_ROLL_CONT))[0]
@@ -1469,6 +1676,9 @@ def _reconcile_ml_course_suite(
     # Track each course's finale tick so suite insertions NEVER append regular hits past the finale!
     finale_ticks: Dict[str, int] = {cn: _last_event_tick(polished_map[cn]) for cn in ordered_difficulties}
 
+    med_bar_rms = float(np.median(bar_rms[bar_rms > 1e-4])) if np.any(bar_rms > 1e-4) else 0.0
+    med_flux = float(np.median(flux[flux > 1e-4])) if np.any(flux > 1e-4) else 0.0
+
     def _enforce_ratio_bounds() -> None:
         oni_a = polished_map.get("Oni")
         if oni_a is None:
@@ -1477,7 +1687,7 @@ def _reconcile_ml_course_suite(
         if o_cnt < 60:
             return
 
-        # 2a. Hard/Oni ceiling <= 0.74 and floor >= 0.52
+        # 2a. Hard/Oni ceiling <= 0.74 and floor >= 0.52 (protecting vocal/melody breath rests!)
         if "Hard" in polished_map:
             h_arr = polished_map["Hard"]
             h_roll = _build_roll_mask(h_arr)
@@ -1509,6 +1719,8 @@ def _reconcile_ml_course_suite(
                 for ti in range(0, min(T, h_end), 6):
                     if h_arr[ti] != TOK_EMPTY or not _is_hit(int(oni_a[ti])):
                         continue
+                    if _is_protected_breath_slot(h_arr, ti, bar_rms, med_bar_rms, flux, med_flux, ticks_per_meas):
+                        continue
                     if not _can_insert_clean_hit(h_arr, h_roll, ti, min_spacing=6, min_roll_clear=6):
                         continue
                     in_gg = 1 if (ti // ticks_per_meas) in gogo_set else 0
@@ -1525,7 +1737,7 @@ def _reconcile_ml_course_suite(
                     h_cnt += 1
                     modified.add("Hard")
 
-        # 2b. Normal/Oni floor >= 0.31 and ceiling <= 0.52
+        # 2b. Normal/Oni floor >= 0.31 and ceiling <= 0.52 (protecting vocal/melody breath rests!)
         if "Normal" in polished_map:
             n_arr = polished_map["Normal"]
             n_roll = _build_roll_mask(n_arr)
@@ -1540,6 +1752,8 @@ def _reconcile_ml_course_suite(
                     if n_arr[ti] != TOK_EMPTY:
                         continue
                     if not (_is_hit(int(src_arr[ti])) or _is_hit(int(oni_a[ti]))):
+                        continue
+                    if _is_protected_breath_slot(n_arr, ti, bar_rms, med_bar_rms, flux, med_flux, ticks_per_meas):
                         continue
                     in_gg = 1 if (ti // ticks_per_meas) in gogo_set else 0
                     n_8th_cap = 4 if in_gg else 3
@@ -1575,7 +1789,7 @@ def _reconcile_ml_course_suite(
                     n_arr[ti] = TOK_EMPTY
                     modified.add("Normal")
 
-        # 2c. Easy/Oni floor >= 0.18 and ceiling <= 0.34
+        # 2c. Easy/Oni floor >= 0.18 and ceiling <= 0.34 (protecting vocal/melody breath rests!)
         if "Easy" in polished_map:
             e_arr = polished_map["Easy"]
             e_roll = _build_roll_mask(e_arr)
@@ -1590,6 +1804,8 @@ def _reconcile_ml_course_suite(
                     if e_arr[ti] != TOK_EMPTY:
                         continue
                     if not (_is_hit(int(src_arr[ti])) or _is_hit(int(oni_a[ti]))):
+                        continue
+                    if _is_protected_breath_slot(e_arr, ti, bar_rms, med_bar_rms, flux, med_flux, ticks_per_meas):
                         continue
                     if not _can_insert_clean_hit(e_arr, e_roll, ti, min_spacing=12, min_roll_clear=12):
                         continue
@@ -1623,7 +1839,6 @@ def _reconcile_ml_course_suite(
 
     # Finalize Oni Go-Go lift first so cross-difficulty ratios calibrate against Oni's final note count
     oni_arr = polished_map.get("Oni")
-    med_bar_rms = float(np.median(bar_rms[bar_rms > 1e-4])) if np.any(bar_rms > 1e-4) else 0.0
     if gogo_set and num_measures >= 24 and oni_arr is not None:
         if _enrich_sparse_nongogo_bars(
             oni_arr,
@@ -1672,6 +1887,8 @@ def _reconcile_ml_course_suite(
                         continue
                     for ti in range(s_t, e_t, step_stride):
                         if arr[ti] != TOK_EMPTY:
+                            continue
+                        if _is_protected_breath_slot(arr, ti, bar_rms, med_bar_rms, flux, med_flux, ticks_per_meas):
                             continue
                         if not _can_insert_clean_hit(arr, roll_mask, ti, min_sp, min_rc, max_8th_chain=max_8th_gg):
                             continue

@@ -926,6 +926,80 @@ def test_polish_pass3b_live_odd_ratio_and_normal_8th_chain_cap():
     assert int(norm[nh[-1]]) == TOK_BIG_DON
 
 
+def test_audio_phrase_symmetry_breath_protection_and_groove_grouping():
+    from yt_to_tja.ml.polish import (
+        _apply_audio_phrase_symmetry,
+        _group_ping_pong_chains,
+        _is_protected_breath_slot,
+    )
+
+    # 1. Audio self-similarity copies bars 0..2 of a matched 4-bar phrase while leaving bar 3 as turnaround
+    nm = 16
+    T = nm * 48
+    rng = np.random.default_rng(123)
+    feats = np.zeros((T, AUDIO_FEAT_DIM), dtype=np.float32)
+    feats[:, -4] = 0.75
+    # Create distinct 4-bar audio motif for bars 0..3 and repeat it on bars 8..11
+    motif_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    other_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    feats[0 : 4 * 48, :48] = motif_mel
+    feats[4 * 48 : 8 * 48, :48] = other_mel
+    feats[8 * 48 : 12 * 48, :48] = motif_mel + 0.02 * rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    feats[12 * 48 : 16 * 48, :48] = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+
+    toks = np.zeros(T, dtype=np.int64)
+    for m in range(4):
+        b = m * 48
+        toks[b + 0] = TOK_DON
+        toks[b + 12] = TOK_DON
+        toks[b + 24] = TOK_KA
+    # Bars 8..11 start with drifted colors, plus a distinct bar-11 turnaround
+    for m in range(8, 12):
+        b = m * 48
+        toks[b + 0] = TOK_KA
+        toks[b + 12] = TOK_DON
+        toks[b + 24] = TOK_DON
+    toks[11 * 48 + 36] = TOK_KA  # Distinct bar-3 turnaround
+
+    _apply_audio_phrase_symmetry(toks, "Hard", nm, feats, [], ticks_per_meas=48)
+    for k in range(3):
+        assert np.array_equal(toks[(8 + k) * 48 : (9 + k) * 48], toks[k * 48 : (k + 1) * 48])
+    # Bar 11 (turnaround) must stay untouched
+    assert toks[11 * 48 + 36] == TOK_KA
+
+    # 2. _is_protected_breath_slot protects quiet bars, empty recovery bars, and bar-4 breath tails
+    bar_rms = np.full(8, 0.8, dtype=np.float32)
+    bar_rms[2] = 0.20  # quiet vocal breath bar
+    flux = np.full(8 * 48, 0.5, dtype=np.float32)
+    arr = np.zeros(8 * 48, dtype=np.int64)
+    # Bar 3 (m % 4 == 3): 2 hits in beats 1-2, intentional empty breath tail on beats 3-4
+    arr[3 * 48 + 0] = TOK_DON
+    arr[3 * 48 + 12] = TOK_KA
+    # Bar 4: active bar with hits in both halves
+    arr[4 * 48 + 0] = TOK_DON
+    arr[4 * 48 + 36] = TOK_KA
+    assert _is_protected_breath_slot(arr, 2 * 48 + 12, bar_rms, 0.8, flux, 0.5)  # quiet bar
+    assert _is_protected_breath_slot(arr, 5 * 48 + 0, bar_rms, 0.8, flux, 0.5)   # empty recovery bar
+    assert _is_protected_breath_slot(arr, 3 * 48 + 30, bar_rms, 0.8, flux, 0.5)  # bar-4 breath tail
+    assert not _is_protected_breath_slot(arr, 4 * 48 + 12, bar_rms, 0.8, flux, 0.5)
+
+    # 3. _group_ping_pong_chains turns long 12121212 into ergonomic 2-note pairs (11221122)
+    pp = np.zeros(2 * 48, dtype=np.int64)
+    for k in range(16):
+        pp[k * 6] = TOK_DON if (k % 2 == 0) else TOK_KA
+    _group_ping_pong_chains(pp, "Hard", alt_cap=5, ticks_per_meas=48)
+    cols = [0 if pp[k * 6] == TOK_DON else 1 for k in range(16)]
+    max_alt = cur_alt = 1
+    for i in range(1, len(cols)):
+        if cols[i] != cols[i - 1]:
+            cur_alt += 1
+            max_alt = max(max_alt, cur_alt)
+        else:
+            cur_alt = 1
+    assert max_alt <= 3, f"Expected grouped 2-note pairs (max_alt<=3), got cols={cols}"
+
+
+
 
 
 
