@@ -84,6 +84,8 @@ class CourseEvalMetrics:
     finale_beat_in_meas: float = 0.0
     finale_strong_beat_ok: bool = True
     max_no_breath_streak: int = 0
+    max_fast_chain: int = 0
+    dominant_bpm: float = 0.0
     leading_blip_gap_bars: int = 0
 
 
@@ -240,6 +242,7 @@ def _evaluate_single_course(
     nongogo_sec = 0.0
     gogo_active_sec = 0.0
     nongogo_active_sec = 0.0
+    bpm_bar_counts: Dict[float, int] = {}
 
     for m_idx, items in enumerate(measures):
         raw_chars = "".join(it[1] for it in items if it[0] == "DATA")
@@ -272,6 +275,7 @@ def _evaluate_single_course(
 
         meas_beats = 4.0 * (num / den)
         m_start_sec = t_sec
+        bpm_bar_counts[bpm] = bpm_bar_counts.get(bpm, 0) + 1
 
         if n_chars == 0:
             dt_sec = meas_beats * 60.0 / bpm
@@ -331,6 +335,11 @@ def _evaluate_single_course(
             nongogo_sec += bar_dur
             if has_hits_in_bar and not has_roll_in_bar:
                 nongogo_active_sec += bar_dur
+
+    if bpm_bar_counts:
+        metrics.dominant_bpm = max(bpm_bar_counts.items(), key=lambda kv: kv[1])[0]
+    else:
+        metrics.dominant_bpm = base_bpm if base_bpm > 0 else 120.0
 
     if big_per_bar:
         metrics.max_big_notes_per_bar = max(big_per_bar)
@@ -498,13 +507,16 @@ def _evaluate_single_course(
     metrics.max_alt_chain = max_alt
     metrics.max_same_color_chain = max_same
 
-    # Longest consecutive hit streak without a >=1.45-beat breathing rest or drumroll/balloon break
+    # Longest consecutive hit streak without a >=1.45-beat breathing rest or drumroll/balloon break,
+    # and longest continuous <=0.5-beat (8th/16th) stamina chain
     max_nb = cur_nb = 0
+    max_fast = cur_fast = 0
     last_hit_beat: Optional[float] = None
     for ev in all_events:
         ev_ch = str(ev["ch"])
         if ev_ch in ("5", "6", "7", "8", "9"):
             cur_nb = 0
+            cur_fast = 0
             last_hit_beat = None
         elif ev_ch in ("1", "2", "3", "4"):
             tb = float(ev["t_beat"])
@@ -512,10 +524,17 @@ def _evaluate_single_course(
                 cur_nb += 1
             else:
                 cur_nb = 1
+            if last_hit_beat is not None and (tb - last_hit_beat) <= 0.52:
+                cur_fast += 1
+            else:
+                cur_fast = 1
             if cur_nb > max_nb:
                 max_nb = cur_nb
+            if cur_fast > max_fast:
+                max_fast = cur_fast
             last_hit_beat = tb
     metrics.max_no_breath_streak = max_nb
+    metrics.max_fast_chain = max_fast
     if big_checked:
         metrics.big_post_clearance_ok_rate = big_ok / float(big_checked)
         metrics.big_in_running_8ths_ratio = big_in_8th_stream / float(big_checked)
@@ -709,13 +728,25 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
                 target=f">={min_density:.0%}/bar",
             )
         )
+        eff_hard_bpm = hard.dominant_bpm if hard.dominant_bpm > 0 else base_bpm
+        fast_cap = 14 if eff_hard_bpm >= 180.0 else 16
+        checks.append(
+            RubricCheck(
+                name="Hard Max Continuous 8th/16th Chain (<=0.5b)",
+                category="Hard Discipline",
+                passed=hard.max_fast_chain <= fast_cap,
+                value=f"{hard.max_fast_chain} notes",
+                target=f"<={fast_cap} notes",
+            )
+        )
+        breath_cap = 44 if eff_hard_bpm >= 180.0 else 48
         checks.append(
             RubricCheck(
                 name="Hard Phrase Breathing Room (Max <1.5b Streak)",
                 category="Hard Discipline",
-                passed=hard.max_no_breath_streak <= 96,
+                passed=hard.max_no_breath_streak <= breath_cap,
                 value=f"{hard.max_no_breath_streak} notes",
-                target="<=96 notes",
+                target=f"<={breath_cap} notes",
             )
         )
 

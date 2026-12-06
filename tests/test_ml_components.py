@@ -1252,6 +1252,395 @@ def test_length_scaled_specials_gogo_spans_and_hard_breathing_check():
     assert rep_ok.courses["Hard"].max_no_breath_streak <= 32
 
 
+def test_hard_continuous_chain_cap_barline_clusters_and_evaluator_rubric():
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+    from yt_to_tja.ml.polish import (
+        _enrich_hard_16th_combos,
+        _enforce_hard_continuous_chain_cap,
+        _find_16th_clusters,
+        _reconcile_ml_course_suite,
+        _run_light_safety_cleanup,
+    )
+
+    def _max_fast_chain(arr: np.ndarray, gogo_set: set[int], only_gogo: bool | None = None) -> int:
+        hits = np.where((arr >= TOK_DON) & (arr <= TOK_BIG_KA))[0]
+        if len(hits) == 0:
+            return 0
+        best = cur = 1
+        for k in range(1, len(hits)):
+            tp, tc = int(hits[k - 1]), int(hits[k])
+            if (tc - tp) <= 6:
+                cur += 1
+            else:
+                cur = 1
+            in_gg = (tc // 48) in gogo_set
+            if only_gogo is None or (in_gg == only_gogo):
+                best = max(best, cur)
+        return best
+
+    def _to_tja(arr: np.ndarray, nm: int, bpm_val: float = 200.0, gogo: list[tuple[int, int]] | None = None) -> str:
+        gg_set = {m for s, e in (gogo or []) for m in range(s, e + 1)}
+        lines = [
+            "TITLE:Universal Collapse Stamina Check",
+            "SUBTITLE:--Test",
+            f"BPM:{bpm_val:.2f}",
+            "WAVE:audio.ogg",
+            "OFFSET:0.000",
+            "DEMOSTART:0.00",
+            "GENRE:Game Music",
+            "SCOREMODE:2",
+            "",
+            "COURSE:Hard",
+            "LEVEL:7",
+            "BALLOON:",
+            "SCOREINIT:500,1500",
+            "SCOREDIFF:100",
+            "",
+            "#START",
+        ]
+        in_gg = False
+        for m in range(nm):
+            want = m in gg_set
+            if want and not in_gg:
+                lines.append("#GOGOSTART")
+                in_gg = True
+            elif not want and in_gg:
+                lines.append("#GOGOEND")
+                in_gg = False
+            lines.append(compress_measure_tokens(arr[m * 48 : (m + 1) * 48]) + ",")
+        if in_gg:
+            lines.append("#GOGOEND")
+        lines.append("#END")
+        return "\n".join(lines) + "\n"
+
+    # 1. Full 200 BPM ML polish: 29-note non-Go-Go 8th walls + 26-note Go-Go wall with 1110 | 1110 barline chain
+    nm = 40
+    T = nm * 48
+    gogo = [(20, 31)]
+    gogo_set = set(range(20, 32))
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, 144:192] = 0.75
+    feats[:, -4] = 0.85
+    feats[:, -3] = 0.55
+    feats[:, -1] = 0.45
+    cfg = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.0)
+
+    hard_raw = np.zeros(T, dtype=np.int64)
+    # Non-Go-Go bars 0..19: solid 8th-note 11222111 walls (160 notes straight!) + protected Big Note + intact 3-note cluster
+    for m in range(38):
+        b = m * 48
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            hard_raw[b + off] = TOK_DON if off in (0, 6, 30, 36, 42) else TOK_KA
+    # Protected Big Note on bar 4 Beat 1 and intact 3-note 16th cluster on bar 6 Beat 3
+    hard_raw[4 * 48 + 0] = TOK_BIG_DON
+    hard_raw[6 * 48 + 24] = TOK_DON
+    hard_raw[6 * 48 + 27] = TOK_DON
+    hard_raw[6 * 48 + 30] = TOK_DON
+    hard_raw[6 * 48 + 33] = TOK_EMPTY
+    # Oni-style barline-chained 1110 | 1110 inside Go-Go (bars 24 -> 25)
+    hard_raw[24 * 48 + 36] = TOK_DON
+    hard_raw[24 * 48 + 39] = TOK_DON
+    hard_raw[24 * 48 + 42] = TOK_DON
+    hard_raw[24 * 48 + 45] = TOK_EMPTY
+    hard_raw[25 * 48 + 0] = TOK_DON
+    hard_raw[25 * 48 + 3] = TOK_DON
+    hard_raw[25 * 48 + 6] = TOK_DON
+    hard_raw[25 * 48 + 9] = TOK_EMPTY
+    hard_raw[38 * 48 + 0] = TOK_BIG_DON
+
+    # Raw chart MUST fail both Hard stamina & phrase breathing checks in evaluator.py
+    raw_rep = evaluate_tja_namco_quality(_to_tja(hard_raw, nm, bpm_val=200.0, gogo=gogo))
+    raw_chk = {c.name: c for c in raw_rep.checks}
+    assert not raw_chk["Hard Max Continuous 8th/16th Chain (<=0.5b)"].passed
+    assert not raw_chk["Hard Phrase Breathing Room (Max <1.5b Streak)"].passed
+    assert raw_rep.courses["Hard"].max_fast_chain >= 25
+
+    # Polished 200 BPM Hard breaks walls cleanly into breathable phrases and de-chains 1110 | 1110
+    hard_pol = _polish_ml_course_tokens(hard_raw, "Hard", nm, feats, gogo, cfg, bpm=200.0)
+    pol_tja = _to_tja(hard_pol, nm, bpm_val=200.0, gogo=gogo)
+    assert validate_tja(pol_tja) == []
+
+    # Verify strict BPM-aware chain caps (<= 8 non-Go-Go, <= 12 Go-Go at 200 BPM)
+    assert _max_fast_chain(hard_pol, gogo_set, only_gogo=False) <= 8
+    assert _max_fast_chain(hard_pol, gogo_set, only_gogo=True) <= 12
+
+    # Verify Beat 1 downbeats, Big Note at bar 4 Beat 1, and intact 3-note cluster at bar 6 Beat 3 survived
+    assert hard_pol[4 * 48 + 0] in (TOK_BIG_DON, TOK_BIG_KA)
+    assert all(TOK_DON <= int(hard_pol[6 * 48 + off]) <= TOK_BIG_KA for off in (24, 27, 30))
+    for m in range(38):
+        assert TOK_DON <= int(hard_pol[m * 48]) <= TOK_BIG_KA, f"Beat 1 was dropped on bar {m}"
+
+    # Verify NO back-to-back 1110 | 1110 barline chains survive (all Hard 16th clusters spaced >= 18 ticks at 200 BPM)
+    cls_pol = _find_16th_clusters(hard_pol)
+    for i in range(1, len(cls_pol)):
+        gap_cl = cls_pol[i][0] - cls_pol[i - 1][-1]
+        assert gap_cl >= 18, f"Back-to-back Hard 16th clusters remained at 200 BPM: {cls_pol[i - 1]} -> {cls_pol[i]} (gap={gap_cl})"
+
+    # Evaluator MUST pass both tightened Hard stamina & phrase breathing checks!
+    pol_rep = evaluate_tja_namco_quality(pol_tja)
+    pol_chk = {c.name: c for c in pol_rep.checks}
+    assert pol_chk["Hard Max Continuous 8th/16th Chain (<=0.5b)"].passed, pol_chk["Hard Max Continuous 8th/16th Chain (<=0.5b)"]
+    assert pol_chk["Hard Phrase Breathing Room (Max <1.5b Streak)"].passed, pol_chk["Hard Phrase Breathing Room (Max <1.5b Streak)"]
+    assert pol_rep.courses["Hard"].max_fast_chain <= 12
+    assert pol_rep.courses["Hard"].max_no_breath_streak <= 44
+
+    # 2. BPM-awareness: 140 BPM uses <= 10 non-Go-Go / <= 14 Go-Go, whereas 200 BPM tightens to <= 8 / <= 12
+    wall_140 = np.zeros(8 * 48, dtype=np.int64)
+    for m in range(7):
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            wall_140[m * 48 + off] = TOK_DON
+    wall_140[7 * 48] = TOK_BIG_DON
+    wall_200 = wall_140.copy()
+    rms_w = np.full(len(wall_140), 0.7, dtype=np.float32)
+    _enforce_hard_continuous_chain_cap(wall_140, 8, [], rms_w, rms_w, bpm=140.0)
+    _enforce_hard_continuous_chain_cap(wall_200, 8, [], rms_w, rms_w, bpm=200.0)
+    assert _max_fast_chain(wall_140, set()) <= 10
+    assert _max_fast_chain(wall_200, set()) <= 8
+    assert _max_fast_chain(wall_140, set()) > _max_fast_chain(wall_200, set())
+
+    # 3. _enrich_hard_16th_combos at 200 BPM never creates 1110 | 1110 and leaves >= 12-tick entry/release around injected combos
+    nm_e = 36
+    T_e = nm_e * 48
+    arr_e = np.zeros(T_e, dtype=np.int64)
+    for m in range(nm_e - 2):
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            arr_e[m * 48 + off] = TOK_DON if (off % 24 < 12) else TOK_KA
+    # Pre-place a Beat-1 1110 on bar 16 so bar 15 Beat-4 MUST NOT receive 1110
+    arr_e[16 * 48 + 0] = TOK_DON
+    arr_e[16 * 48 + 3] = TOK_DON
+    arr_e[16 * 48 + 6] = TOK_DON
+    arr_e[16 * 48 + 9] = TOK_EMPTY
+    arr_e[(nm_e - 2) * 48] = TOK_BIG_DON
+    flx_e = np.full(T_e, 0.85, dtype=np.float32)
+    low_e = np.full(T_e, 0.55, dtype=np.float32)
+    hi_e = np.full(T_e, 0.45, dtype=np.float32)
+    added_e = _enrich_hard_16th_combos(arr_e, nm_e, [(8, 23)], flx_e, low_e, hi_e, bpm=200.0)
+    assert added_e > 0
+    cls_e = _find_16th_clusters(arr_e)
+    for i in range(1, len(cls_e)):
+        assert (cls_e[i][0] - cls_e[i - 1][-1]) >= 18
+    # Every newly injected 16th cluster at 200 BPM must have >= 12-tick release (no hit at cl[-1] + 6)
+    for cl in cls_e:
+        if cl[0] == 16 * 48:
+            continue
+        assert cl[-1] + 6 >= T_e or not (TOK_DON <= int(arr_e[cl[-1] + 6]) <= TOK_BIG_KA), (
+            f"Injected 200 BPM Hard cluster {cl} lacked >=1.0-beat release"
+        )
+
+    # 4. Suite reconciliation & _run_light_safety_cleanup cannot re-bridge Hard breath gaps or 1110 | 1110
+    oni_dense = np.zeros(T, dtype=np.int64)
+    for m in range(38):
+        for off in (0, 3, 6, 12, 18, 24, 27, 30, 36, 42):
+            oni_dense[m * 48 + off] = TOK_DON if (off % 24 < 12) else TOK_KA
+    oni_dense[38 * 48] = TOK_BIG_DON
+    suite = _reconcile_ml_course_suite(
+        {"Hard": hard_pol.copy(), "Oni": oni_dense},
+        ["Hard", "Oni"],
+        nm,
+        feats,
+        gogo,
+        cfg,
+        bpm=200.0,
+    )
+    assert _max_fast_chain(suite["Hard"], gogo_set, only_gogo=False) <= 8
+    assert _max_fast_chain(suite["Hard"], gogo_set, only_gogo=True) <= 12
+
+    # Direct _run_light_safety_cleanup check on raw 25-note wall + 1110 | 1110
+    raw_clean = hard_raw.copy()
+    _run_light_safety_cleanup(
+        raw_clean, "Hard", nm, feats[:, -4], feats[:, -3], feats[:, -1],
+        gogo_ranges=gogo, flux=feats[:, 144], bpm=200.0,
+    )
+    assert _max_fast_chain(raw_clean, gogo_set, only_gogo=False) <= 8
+    assert _max_fast_chain(raw_clean, gogo_set, only_gogo=True) <= 12
+    cls_rc = _find_16th_clusters(raw_clean)
+    for i in range(1, len(cls_rc)):
+        assert (cls_rc[i][0] - cls_rc[i - 1][-1]) >= 18
+
+
+def test_audio_grounded_don_ka_fidelity_in_polish():
+    from yt_to_tja.ml.polish import (
+        _apply_audio_phrase_symmetry,
+        _enrich_hard_16th_combos,
+        _group_ping_pong_chains,
+    )
+
+    # 1a. _apply_audio_phrase_symmetry rejects moderate Mel cosine (~0.89 < 0.92) so dense tracks don't false-trigger
+    nm = 16
+    T = nm * 48
+    rng = np.random.default_rng(42)
+    feats = np.zeros((T, AUDIO_FEAT_DIM), dtype=np.float32)
+    feats[:, -4] = 0.8
+    base_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    ortho_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    # Construct ~0.89 Mel cosine (cos ~ 1 / sqrt(1 + 0.52^2) ~ 0.887)
+    feats[0 : 4 * 48, :48] = base_mel
+    feats[4 * 48 : 8 * 48, :48] = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    feats[8 * 48 : 12 * 48, :48] = base_mel + 0.52 * ortho_mel
+    feats[12 * 48 : 16 * 48, :48] = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+
+    toks = np.zeros(T, dtype=np.int64)
+    for m in range(4):
+        b = m * 48
+        toks[b + 0], toks[b + 12], toks[b + 24] = TOK_DON, TOK_DON, TOK_DON
+    for m in range(8, 12):
+        b = m * 48
+        toks[b + 0], toks[b + 12], toks[b + 24] = TOK_KA, TOK_KA, TOK_KA
+
+    _apply_audio_phrase_symmetry(toks, "Hard", nm, feats, [], ticks_per_meas=48)
+    # Bars 8..10 must NOT be overwritten with Don-only template
+    for m in range(8, 11):
+        assert toks[m * 48 + 0] == TOK_KA
+        assert toks[m * 48 + 12] == TOK_KA
+
+    # 1b. High Mel (~0.97) but inverted onset-flux & timbre contour must also NOT stamp stale colors
+    feats_inv = feats.copy()
+    feats_inv[8 * 48 : 12 * 48, :48] = base_mel + 0.15 * ortho_mel  # ~0.988 cosine
+    # Bar 0..2: strong flux on Beat 1/3, dark timbre (-0.4); Bar 8..10: strong flux on Beat 2/4, bright timbre (+0.4)
+    for m in range(4):
+        b = m * 48
+        feats_inv[b : b + 12, 144:192] = 0.9
+        feats_inv[b + 24 : b + 36, 144:192] = 0.9
+        feats_inv[b + 12 : b + 24, 144:192] = 0.1
+        feats_inv[b + 36 : b + 48, 144:192] = 0.1
+        feats_inv[b : b + 48, -3] = 0.8
+        feats_inv[b : b + 48, -1] = 0.3
+    for m in range(8, 12):
+        b = m * 48
+        feats_inv[b : b + 12, 144:192] = 0.1
+        feats_inv[b + 24 : b + 36, 144:192] = 0.1
+        feats_inv[b + 12 : b + 24, 144:192] = 0.9
+        feats_inv[b + 36 : b + 48, 144:192] = 0.9
+        feats_inv[b : b + 48, -3] = 0.3
+        feats_inv[b : b + 48, -1] = 0.8
+
+    toks_inv = toks.copy()
+    _apply_audio_phrase_symmetry(toks_inv, "Hard", nm, feats_inv, [], ticks_per_meas=48)
+    for m in range(8, 11):
+        assert toks_inv[m * 48 + 0] == TOK_KA
+        assert toks_inv[m * 48 + 24] == TOK_KA
+
+    # 1c. Mid-high Mel (~0.935) + matching flux/timbre contour copies rhythm while keeping target Don/Ka colors
+    feats_mid = np.zeros((T, AUDIO_FEAT_DIM), dtype=np.float32)
+    feats_mid[:, -4] = 0.8
+    feats_mid[0 : 4 * 48, :48] = base_mel
+    feats_mid[4 * 48 : 8 * 48, :48] = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    # 0.37 noise -> cos ~ 1 / sqrt(1 + 0.37^2) ~ 0.938 (in [0.92, 0.95) rhythm-only tier!)
+    feats_mid[8 * 48 : 12 * 48, :48] = base_mel + 0.37 * ortho_mel
+    feats_mid[12 * 48 : 16 * 48, :48] = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    for m in (*range(4), *range(8, 12)):
+        b = m * 48
+        feats_mid[b : b + 12, 144:192] = 0.9
+        feats_mid[b + 12 : b + 24, 144:192] = 0.2
+        feats_mid[b + 24 : b + 36, 144:192] = 0.9
+        feats_mid[b + 36 : b + 48, 144:192] = 0.2
+        feats_mid[b : b + 24, -3] = 0.7
+        feats_mid[b : b + 24, -1] = 0.4
+        feats_mid[b + 24 : b + 48, -3] = 0.4
+        feats_mid[b + 24 : b + 48, -1] = 0.7
+
+    toks_mid = np.zeros(T, dtype=np.int64)
+    for m in range(4):
+        b = m * 48
+        toks_mid[b + 0], toks_mid[b + 12], toks_mid[b + 24], toks_mid[b + 36] = TOK_DON, TOK_DON, TOK_DON, TOK_DON
+    for m in range(8, 12):
+        b = m * 48
+        # Target has Ka at Beat 1 & Beat 3 (missing Beat 2 & Beat 4)
+        toks_mid[b + 0], toks_mid[b + 24] = TOK_KA, TOK_KA
+
+    _apply_audio_phrase_symmetry(toks_mid, "Hard", nm, feats_mid, [], ticks_per_meas=48)
+    for m in range(8, 11):
+        b = m * 48
+        # Rhythm positions from bars 0..2 were aligned (hits at 0, 12, 24, 36)
+        assert toks_mid[b + 12] != TOK_EMPTY and toks_mid[b + 36] != TOK_EMPTY
+        # Existing target Ka colors at Beat 1 & Beat 3 were preserved (NOT stamped to Don)
+        assert toks_mid[b + 0] == TOK_KA
+        assert toks_mid[b + 24] == TOK_KA
+        # Newly filled tick 36 in bright second half chose Ka from audio brightness
+        assert toks_mid[b + 36] == TOK_KA
+
+    # 2a. _group_ping_pong_chains breaks a 6-note alternating chain at the minimum audio-aligned point (1 flip, not 3)
+    pp6 = np.zeros(48, dtype=np.int64)
+    low6 = np.full(48, 0.5, dtype=np.float32)
+    high6 = np.full(48, 0.5, dtype=np.float32)
+    # Orig: D K D K D K at ticks 0, 6, 12, 18, 24, 30; tick 18 (index 3) is actually bassy Don (low > high)
+    for k in range(6):
+        pp6[k * 6] = TOK_DON if (k % 2 == 0) else TOK_KA
+    low6[0], high6[0] = 0.8, 0.3
+    low6[6], high6[6] = 0.3, 0.8
+    low6[12], high6[12] = 0.8, 0.3
+    low6[18], high6[18] = 0.85, 0.25  # Bassy kick where Transformer put Ka -> best break point!
+    low6[24], high6[24] = 0.8, 0.3
+    low6[30], high6[30] = 0.3, 0.8
+    orig6 = pp6.copy()
+    _group_ping_pong_chains(pp6, "Hard", alt_cap=5, ticks_per_meas=48, low_t=low6, high_t=high6)
+    flips = [k for k in range(6) if pp6[k * 6] != orig6[k * 6]]
+    assert flips == [3], f"Expected minimal single audio-aligned flip at index 3, got flips={flips}"
+    assert pp6[18] == TOK_DON
+
+    # 2b. _group_ping_pong_chains chooses KKDD phase over blind DDKK when audio strongly favors KKDD
+    pp8 = np.zeros(48, dtype=np.int64)
+    low8 = np.zeros(48, dtype=np.float32)
+    high8 = np.zeros(48, dtype=np.float32)
+    for k in range(8):
+        pp8[k * 6] = TOK_DON if (k % 2 == 0) else TOK_KA
+        # Audio strongly wants K K D D K K D D
+        want_ka = (k // 2) % 2 == 0
+        high8[k * 6] = 0.95 if want_ka else 0.15
+        low8[k * 6] = 0.15 if want_ka else 0.95
+    _group_ping_pong_chains(pp8, "Hard", alt_cap=5, ticks_per_meas=48, low_t=low8, high_t=high8)
+    got8 = [0 if pp8[k * 6] == TOK_DON else 1 for k in range(8)]
+    assert got8 == [1, 1, 0, 0, 1, 1, 0, 0], f"Expected audio-driven KKDDKKDD, got {got8}"
+
+    # 3. _enrich_hard_16th_combos follows existing Ka/Don anchors & high_t vs low_t instead of hard-coding B1=Don, B3=Ka
+    nm_h = 32
+    T_h = nm_h * 48
+    arr_h = np.zeros(T_h, dtype=np.int64)
+    flux_h = np.full(T_h, 0.85, dtype=np.float32)
+    low_h = np.full(T_h, 0.50, dtype=np.float32)
+    high_h = np.full(T_h, 0.50, dtype=np.float32)
+    for m in range(nm_h - 2):
+        b = m * 48
+        # Beat 1 anchored as Ka (2), Beat 3 anchored as Don (1) across every bar!
+        for off in (0, 6, 12, 18):
+            arr_h[b + off] = TOK_KA
+            high_h[b + off] = 0.85
+            low_h[b + off] = 0.25
+        for off in (24, 30, 36, 42):
+            arr_h[b + off] = TOK_DON
+            high_h[b + off] = 0.25
+            low_h[b + off] = 0.85
+    arr_h[(nm_h - 2) * 48] = TOK_BIG_DON
+
+    added_h = _enrich_hard_16th_combos(arr_h, nm_h, [(8, 23)], flux_h, low_h, high_h, bpm=150.0)
+    assert added_h > 0
+    # Every newly added Beat-1 cluster must stay Ka (2220) and every Beat-3 cluster must stay Don (1110)!
+    from yt_to_tja.ml.polish import _find_16th_clusters
+
+    cls_h = _find_16th_clusters(arr_h)
+    b1_cls = [cl for cl in cls_h if (cl[0] % 48) == 0]
+    b3_cls = [cl for cl in cls_h if (cl[0] % 48) == 24]
+    assert len(b1_cls) >= 2 and len(b3_cls) >= 2
+    for cl in b1_cls:
+        assert all(arr_h[t] == TOK_KA for t in cl), f"Beat-1 Ka anchor was overwritten to Don in {cl}"
+    for cl in b3_cls:
+        assert all(arr_h[t] == TOK_DON for t in cl), f"Beat-3 Don anchor was overwritten to Ka in {cl}"
+
+    # 4. Full Hard polish Beat-1 Don anchoring never splits a Beat-1 2220 cluster into mixed 1220
+    feats_b1 = np.full((T_h, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats_b1[:, 144:192] = 0.7
+    feats_b1[:, -4] = 0.8
+    feats_b1[:, -3] = 0.45
+    feats_b1[:, -1] = 0.65
+    cfg_h = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.0)
+    pol_h = _polish_ml_course_tokens(arr_h, "Hard", nm_h, feats_b1, [(8, 23)], cfg_h, bpm=150.0)
+    for cl in _find_16th_clusters(pol_h):
+        cols_cl = {0 if pol_h[t] in (TOK_DON, TOK_BIG_DON) else 1 for t in cl}
+        assert len(cols_cl) == 1, f"Hard 16th cluster became mixed-color after Beat-1 anchoring: {cl}"
+
+
+
+
 
 
 

@@ -613,6 +613,7 @@ def generate_tja_ml(
         gogo_ranges=gogo_ranges,
         config=config,
         ticks_per_meas=ticks_per_meas,
+        bpm=dom_bpm,
     )
 
     return assemble_tja_from_tokens(

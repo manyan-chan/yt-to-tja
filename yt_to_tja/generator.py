@@ -70,6 +70,189 @@ from yt_to_tja.scoring import (
 from yt_to_tja.validator import VALID_MEASURE_DIVISORS, VALID_NOTE_CHARS, validate_tja
 
 
+def _enforce_procedural_hard_stamina_and_breathing(
+    grid: List[str],
+    steps: Sequence[GridStepFeature],
+    gogo_measure_set: set[int],
+    dom_bpm: float,
+    subdivisions: int = 16,
+) -> None:
+    """Enforce BPM-aware Hard stamina, back-to-back 16th de-chaining, and phrase breathing on a 16-step grid.
+
+    Mirrors the ML Hard polish guardrails:
+      1. De-chains Oni-style back-to-back 16th clusters across barlines/beats (e.g. 1110 | 1110).
+      2. Caps uninterrupted <= 0.5-beat (gap <= 2 steps) chains (<= 10 non-Go-Go / <= 14 Go-Go;
+         <= 8 non-Go-Go / <= 12 Go-Go at >= 180 BPM) by dropping the weakest off-beat 8th note
+         (never Beat 1, finale, Big Notes, or inside a 16th cluster) to open a >= 1.0-beat gap.
+      3. Guarantees >= 1.5-beat (6-step) phrase breathing rests every <= 32 notes (>= 180 BPM)
+         or <= 36 notes (< 180 BPM) on phrase-end bar tails.
+    """
+    n = len(grid)
+    if subdivisions != 16 or n == 0:
+        return
+    num_measures = n // subdivisions
+
+    def _find_clusters_16() -> List[List[int]]:
+        hits_16 = [i for i, ch in enumerate(grid) if ch in ("1", "2", "3", "4")]
+        if len(hits_16) < 2:
+            return []
+        res: List[List[int]] = []
+        cur = [hits_16[0]]
+        for k in range(1, len(hits_16)):
+            if hits_16[k] - hits_16[k - 1] == 1:
+                cur.append(hits_16[k])
+            else:
+                if len(cur) >= 2:
+                    res.append(cur)
+                cur = [hits_16[k]]
+        if len(cur) >= 2:
+            res.append(cur)
+        return res
+
+    def _step_energy(idx: int) -> float:
+        if 0 <= idx < len(steps):
+            return float(steps[idx].onset_strength)
+        return 0.0
+
+    # Step 1: De-chain back-to-back 16th clusters (e.g. Beat-4 1110 | Beat-1 1110)
+    min_cluster_ioi = 6 if dom_bpm >= 180.0 else 4
+    clusters = _find_clusters_16()
+    hit_all = [i for i, ch in enumerate(grid) if ch in ("1", "2", "3", "4")]
+    if not hit_all:
+        return
+    last_h = hit_all[-1]
+
+    if len(clusters) >= 2:
+        def _simplify_cl(cl: List[int]) -> None:
+            anchor = next((t for t in cl if (t % 4) == 0), cl[0])
+            for t in cl:
+                if t == anchor or t == last_h or grid[t] in ("3", "4"):
+                    continue
+                grid[t] = "0"
+
+        kept_prev = clusters[0]
+        for cl in clusters[1:]:
+            gap = cl[0] - kept_prev[-1]
+            has_roll = any(grid[q] in "56789" for q in range(kept_prev[-1] + 1, cl[0]))
+            if not has_roll and gap < min_cluster_ioi:
+                if (cl[0] % subdivisions) == 0 and (kept_prev[0] % subdivisions) != 0:
+                    _simplify_cl(kept_prev)
+                    kept_prev = cl
+                else:
+                    _simplify_cl(cl)
+            else:
+                kept_prev = cl
+
+    # Step 2: BPM-aware continuous <= 0.5-beat (gap <= 2 steps) 8th/16th chain cap
+    non_gogo_cap = 8 if dom_bpm >= 180.0 else 10
+    gogo_cap = 12 if dom_bpm >= 180.0 else 14
+    phrase_cap = 32 if dom_bpm >= 180.0 else 36
+
+    cluster_ticks = {t for cl in _find_clusters_16() for t in cl}
+    hit_idx = [i for i, ch in enumerate(grid) if ch in ("1", "2", "3", "4")]
+    if len(hit_idx) <= non_gogo_cap:
+        return
+    last_h = hit_idx[-1]
+
+    chain: List[int] = [hit_idx[0]]
+    for k in range(1, len(hit_idx)):
+        ip, ic = hit_idx[k - 1], hit_idx[k]
+        has_roll = any(grid[q] in "56789" for q in range(ip + 1, ic))
+        if (ic - ip) <= 2 and not has_roll:
+            chain.append(ic)
+        else:
+            chain = [ic]
+
+        cap = gogo_cap if (ic // subdivisions) in gogo_measure_set else non_gogo_cap
+        while len(chain) > cap:
+            mid_pos = max(1, len(chain) // 2)
+            cands: List[Tuple[int, float, int, int, int]] = []
+            for pos in range(1, len(chain)):
+                idx_c = chain[pos]
+                if (
+                    idx_c == last_h
+                    or (idx_c % subdivisions) == 0
+                    or grid[idx_c] in ("3", "4")
+                    or idx_c in cluster_ticks
+                ):
+                    continue
+                prev_i = chain[pos - 1]
+                next_i = chain[pos + 1] if pos + 1 < len(chain) else (hit_idx[k + 1] if k + 1 < len(hit_idx) else n + 16)
+                if (next_i - prev_i) < 4:
+                    continue
+                off_bar = idx_c % subdivisions
+                if (idx_c % 4) == 2:
+                    tier = 0 if pos >= mid_pos else 1
+                elif off_bar in (4, 12):
+                    tier = 2
+                else:
+                    tier = 3
+                breath_pref = 0 if off_bar in (14, 6) else 1
+                cands.append((tier, _step_energy(idx_c), breath_pref, -pos, pos))
+
+            if not cands:
+                break
+            cands.sort()
+            drop_pos = cands[0][4]
+            grid[chain[drop_pos]] = "0"
+            chain = chain[drop_pos + 1 :]
+
+    # Step 3: Phrase breathing room (>= 1.5-beat / 6-step rest every <= phrase_cap notes)
+    hit_idx = [i for i, ch in enumerate(grid) if ch in ("1", "2", "3", "4")]
+    if len(hit_idx) <= phrase_cap:
+        return
+    last_h = hit_idx[-1]
+    cluster_ticks = {t for cl in _find_clusters_16() for t in cl}
+
+    streak: List[int] = [hit_idx[0]]
+    for k in range(1, len(hit_idx)):
+        ip, ic = hit_idx[k - 1], hit_idx[k]
+        has_roll = any(grid[q] in "56789" for q in range(ip + 1, ic))
+        if (ic - ip) < 6 and not has_roll:
+            streak.append(ic)
+        else:
+            streak = [ic]
+
+        if len(streak) > phrase_cap:
+            lo_m = streak[max(0, len(streak) // 3)] // subdivisions
+            hi_m = min(num_measures - 1, streak[-1] // subdivisions)
+            bar_cands: List[Tuple[int, int, int, float, int]] = []
+            for m_i in range(lo_m, hi_m + 1):
+                b_s = m_i * subdivisions
+                tail_s = b_s + 11  # Leave step 10 intact -> 16 - 10 = 6 steps (1.50 beats) to next Beat 1
+                tail_e = min(n, b_s + subdivisions)
+                if tail_s >= tail_e or tail_e > last_h - 4:
+                    continue
+                if any(grid[q] in "56789" for q in range(b_s, tail_e)):
+                    continue
+                if any(grid[q] in ("3", "4") for q in range(tail_s, tail_e)):
+                    continue
+                tail_hits = [q for q in range(tail_s, tail_e) if grid[q] in ("1", "2")]
+                if not tail_hits:
+                    continue
+                if any(q in cluster_ticks for q in tail_hits):
+                    continue
+                prev_hits = [s_i for s_i in streak if s_i < tail_s]
+                next_hits = [s_i for s_i in streak if s_i >= tail_e]
+                left_i = prev_hits[-1] if prev_hits else (b_s - subdivisions)
+                right_i = next_hits[0] if next_hits else (hit_idx[k + 1] if k + 1 < len(hit_idx) else n + 16)
+                if (right_i - left_i) < 6:
+                    continue
+                phrase_rank = 0 if (m_i % 4 == 3) else (1 if (m_i % 2 == 1) else 2)
+                gogo_rank = 1 if m_i in gogo_measure_set else 0
+                tot_e = sum(_step_energy(q) for q in tail_hits)
+                bar_cands.append((phrase_rank, gogo_rank, len(tail_hits), tot_e, m_i))
+
+            if bar_cands:
+                bar_cands.sort()
+                best_m = bar_cands[0][4]
+                tail_s = best_m * subdivisions + 11
+                tail_e = min(n, (best_m + 1) * subdivisions)
+                for q in range(tail_s, tail_e):
+                    grid[q] = "0"
+                streak = [s_i for s_i in streak if s_i >= tail_e]
+
+
 def _assemble_course_from_masks(
     analysis: AnalysisResult,
     preset: DifficultyPreset,
@@ -152,8 +335,14 @@ def _assemble_course_from_masks(
             grid[idx] = "2" if ka_scores[idx] > 0.0 else "1"
             last_note_idx = idx
 
-    # 3. Viterbi DP + canonical 16th-note compound motifs (NO destructive post-hoc pass!)
+    # 2b. BPM-aware Hard stamina, back-to-back 16th de-chaining, & phrase breathing room
     dom_bpm = _dominant_bpm(analysis)
+    if preset.name == "Hard" and use_fun_sculpting and subdivisions == 16 and total_steps > 0:
+        _enforce_procedural_hard_stamina_and_breathing(
+            grid, steps, gogo_measure_set, dom_bpm, subdivisions=subdivisions
+        )
+
+    # 3. Viterbi DP + canonical 16th-note compound motifs (NO destructive post-hoc pass!)
     cluster_count = _optimize_colors_viterbi_and_motifs(
         grid, ka_scores, steps, preset, dom_bpm, style, gogo_measure_set
     )
@@ -803,6 +992,8 @@ def _assemble_course_from_masks(
                         p_body = list(prev_raw)
                         p_body[11] = "0"  # Strict 3-note cluster boundary
                         if preset.name == "Hard":
+                            if p_body[10] in ("1", "2") and p_body[9] == "0":
+                                p_body[10] = "0"  # Clean 1.0-beat breath before closing 3-note pickup
                             p_ch = "2" if big_ch == "3" else "1"
                             p_body[12], p_body[13], p_body[14], p_body[15] = p_ch, p_ch, p_ch, "0"
                         else:

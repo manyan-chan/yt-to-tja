@@ -1813,6 +1813,82 @@ def test_procedural_pass5c_preserves_climax_big_pair_roll_breaks_and_short_clip_
         assert st.big_don + st.big_ka <= 4, f"{st.course} exceeded 4-bar Big-Note cap on 3-bar clip: {st}"
 
 
+def test_procedural_hard_stamina_chain_cap_and_barline_cluster_dechaining():
+    """Verify procedural Hard breaks 25+ note non-stop 8th/16th walls & 1110 | 1110 barline chains at 200 BPM."""
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+    from yt_to_tja.generator import _enforce_procedural_hard_stamina_and_breathing
+
+    # 1. Direct unit check on a 200 BPM 16-step grid with 28-note non-Go-Go wall + Go-Go 1110 | 1110
+    nm = 32
+    an = _make_synthetic_analysis(num_measures=nm, bpm=200.0, first_beat_sec=0.5)
+    gogo_set = set(range(16, 24))
+    grid = ["0"] * (nm * 16)
+    for m in range(nm - 1):
+        b = m * 16
+        for s in (0, 2, 4, 6, 8, 10, 12, 14):
+            grid[b + s] = "1" if s in (0, 2, 10, 12, 14) else "2"
+    # Protected Big Note on bar 4 Beat 1 & intact 3-note 16th cluster on bar 6 Beat 3
+    grid[4 * 16 + 0] = "3"
+    grid[6 * 16 + 8] = "1"
+    grid[6 * 16 + 9] = "1"
+    grid[6 * 16 + 10] = "1"
+    grid[6 * 16 + 11] = "0"
+    # Back-to-back 1110 | 1110 across barline 18 -> 19 inside Go-Go
+    grid[18 * 16 + 12] = "1"
+    grid[18 * 16 + 13] = "1"
+    grid[18 * 16 + 14] = "1"
+    grid[18 * 16 + 15] = "0"
+    grid[19 * 16 + 0] = "1"
+    grid[19 * 16 + 1] = "1"
+    grid[19 * 16 + 2] = "1"
+    grid[19 * 16 + 3] = "0"
+    grid[(nm - 1) * 16 + 0] = "3"
+
+    _enforce_procedural_hard_stamina_and_breathing(grid, an.steps, gogo_set, dom_bpm=200.0, subdivisions=16)
+
+    # Check non-Go-Go <= 8 and Go-Go <= 12 continuous <=0.5b chains
+    hits = [i for i, ch in enumerate(grid) if ch in ("1", "2", "3", "4")]
+    cur = 1
+    max_ng = max_gg = 1
+    for k in range(1, len(hits)):
+        if hits[k] - hits[k - 1] <= 2:
+            cur += 1
+        else:
+            cur = 1
+        if (hits[k] // 16) in gogo_set:
+            max_gg = max(max_gg, cur)
+        else:
+            max_ng = max(max_ng, cur)
+    assert max_ng <= 8, f"Procedural Hard non-Go-Go continuous chain exceeded 8 at 200 BPM: {max_ng}"
+    assert max_gg <= 12, f"Procedural Hard Go-Go continuous chain exceeded 12 at 200 BPM: {max_gg}"
+    assert grid[4 * 16 + 0] == "3"
+    assert grid[6 * 16 + 8 : 6 * 16 + 11] == ["1", "1", "1"]
+    # Bar 18 Beat 4 must NOT still chain a 16th cluster into Bar 19 Beat 1
+    assert not (grid[18 * 16 + 13] in "1234" and grid[19 * 16 + 1] in "1234")
+
+    # 2. Full procedural 200 BPM dense chart passes tightened Hard evaluator rubric checks
+    an2 = _make_synthetic_analysis(num_measures=40, bpm=200.0, first_beat_sec=0.5)
+    an2.gogo_ranges = [(16, 27)]
+    for m in range(40):
+        an2.measure_energies[m] = 0.90 if 16 <= m <= 27 else 0.70
+    for s in an2.steps:
+        s.is_onset_peak = (s.step_index % 2 == 0) or (s.measure_index in range(16, 28) and s.step_index in (1, 9, 13))
+        s.onset_strength = 8.5 if s.is_onset_peak else 1.0
+        s.rms = 0.85
+
+    tja_text, _ = generate_tja(
+        SongMetadata(title="Procedural 200 BPM Hard Breath", artist="Tester"),
+        an2,
+        ChartConfig(difficulties=["Hard", "Oni"], drumroll_sensitivity=0.0),
+    )
+    assert validate_tja(tja_text) == []
+    rep = evaluate_tja_namco_quality(tja_text)
+    by_name = {c.name: c for c in rep.checks}
+    assert by_name["Hard Max Continuous 8th/16th Chain (<=0.5b)"].passed, by_name["Hard Max Continuous 8th/16th Chain (<=0.5b)"]
+    assert by_name["Hard Phrase Breathing Room (Max <1.5b Streak)"].passed, by_name["Hard Phrase Breathing Room (Max <1.5b Streak)"]
+
+
+
 
 
 
