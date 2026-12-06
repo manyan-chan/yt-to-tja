@@ -12,6 +12,7 @@ from yt_to_tja.utils import (
     calculate_tja_offset,
     check_ffmpeg,
     format_tja_offset,
+    install_song_folder,
     sanitize_filename,
     zip_song_folder,
 )
@@ -66,3 +67,17 @@ def test_zip_song_folder(tmp_path: Path):
         names = set(zf.namelist())
     assert "Senbonzakura/audio.ogg" in names
     assert "Senbonzakura/chart.tja" in names
+
+
+def test_install_song_folder(tmp_path: Path):
+    src_root = tmp_path / "out"
+    song_dir = src_root / "My Song"
+    song_dir.mkdir(parents=True)
+    (song_dir / "audio.ogg").write_bytes(b"OggS_fake_audio")
+    (song_dir / "chart.tja").write_text("TITLE:My Song\n", encoding="utf-8")
+
+    opentaiko_dir = tmp_path / "OpenTaiko Hub" / "Songs" / "11 My Songs"
+    installed = install_song_folder(song_dir, opentaiko_dir)
+    assert installed == opentaiko_dir / "My Song"
+    assert (installed / "audio.ogg").read_bytes() == b"OggS_fake_audio"
+    assert (installed / "chart.tja").read_text(encoding="utf-8") == "TITLE:My Song\n"

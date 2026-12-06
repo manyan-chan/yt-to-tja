@@ -13,7 +13,14 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from yt_to_tja.config import ALL_DIFFICULTY_ORDER, CHART_STYLES, ChartConfig, DIFFICULTY_ORDER, STEM_MODES
+from yt_to_tja.config import (
+    ALL_DIFFICULTY_ORDER,
+    CHART_STYLES,
+    ChartConfig,
+    DEFAULT_OPENTAIKO_SONGS_DIR,
+    DIFFICULTY_ORDER,
+    STEM_MODES,
+)
 from yt_to_tja.evaluator import evaluate_tja_namco_quality
 from yt_to_tja.pipeline import run_pipeline
 from yt_to_tja.utils import DependencyError, format_tja_offset
@@ -146,6 +153,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip creating a .zip archive of the resulting song folder.",
     )
     parser.add_argument(
+        "--install-dir",
+        type=Path,
+        default=None,
+        help="OpenTaiko Songs folder to copy the finished track into (default: auto-copy to OpenTaiko Hub '11 My Songs' when using default --output-dir).",
+    )
+    parser.add_argument(
+        "--no-install",
+        action="store_true",
+        help="Skip auto-copying the finished track to OpenTaiko Hub's '11 My Songs' folder.",
+    )
+    parser.add_argument(
         "--eval",
         dest="run_eval",
         action="store_true",
@@ -178,6 +196,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         ml_temperature=max(0.0, min(2.0, args.ml_temperature)),
     )
 
+    resolved_install_dir: Optional[Path] = None
+    if not args.no_install:
+        if args.install_dir is not None:
+            resolved_install_dir = args.install_dir
+        elif args.output_dir == Path("output") and DEFAULT_OPENTAIKO_SONGS_DIR.exists():
+            resolved_install_dir = DEFAULT_OPENTAIKO_SONGS_DIR
+
     try:
         result = run_pipeline(
             url=args.url,
@@ -189,6 +214,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             cookies_file=args.cookies,
             cookies_from_browser=args.cookies_from_browser,
             create_zip=not args.no_zip,
+            install_dir=resolved_install_dir,
             progress_callback=_cli_progress,
         )
     except DependencyError as exc:
@@ -213,6 +239,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"  Chart:       {result.tja_path}")
     if result.zip_path:
         print(f"  Zip Archive: {result.zip_path}")
+    if result.installed_dir:
+        print(f"  OpenTaiko:   {result.installed_dir}")
 
     print("\n  Generated Courses:")
     print(

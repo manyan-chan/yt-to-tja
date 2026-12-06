@@ -15,7 +15,13 @@ from typing import Any, List, Optional, Tuple
 
 import gradio as gr
 
-from yt_to_tja.config import ALL_DIFFICULTY_ORDER, CHART_STYLES, ChartConfig, DIFFICULTY_ORDER
+from yt_to_tja.config import (
+    ALL_DIFFICULTY_ORDER,
+    CHART_STYLES,
+    ChartConfig,
+    DEFAULT_OPENTAIKO_SONGS_DIR,
+    DIFFICULTY_ORDER,
+)
 from yt_to_tja.evaluator import NamcoQualityReport, evaluate_tja_namco_quality
 from yt_to_tja.pipeline import run_pipeline
 from yt_to_tja.utils import DependencyError, check_ffmpeg, format_tja_offset
@@ -153,6 +159,8 @@ def _convert_handler(
     artist_override: str,
     genre: str,
     cookies_from_browser: str,
+    auto_install_opentaiko: bool,
+    install_dir_str: str,
     output_dir_str: str,
     progress: gr.Progress = gr.Progress(),
 ) -> Tuple[Any, ...]:
@@ -199,6 +207,10 @@ def _convert_handler(
     def _on_progress(frac: float, msg: str) -> None:
         progress(frac, desc=msg)
 
+    install_dir_arg: Optional[Path] = None
+    if auto_install_opentaiko and (install_dir_str or "").strip():
+        install_dir_arg = Path(install_dir_str.strip())
+
     try:
         result = run_pipeline(
             url=url_arg,
@@ -209,6 +221,7 @@ def _convert_handler(
             artist_override=artist_override.strip() or None,
             cookies_from_browser=browser_arg,
             create_zip=True,
+            install_dir=install_dir_arg,
             progress_callback=_on_progress,
         )
     except DependencyError as exc:
@@ -266,10 +279,11 @@ def _convert_handler(
     zip_out = str(result.zip_path) if result.zip_path else None
     audio_out = str(result.audio_path)
 
+    installed_note = f" Installed to `{result.installed_dir}`." if result.installed_dir else ""
     status_msg = (
         f"Ready! Generated `{result.output_dir.name}` "
         f"({len(result.course_stats)} courses, Namco Rubric **{rubric_report.score:.1f}/100**, "
-        f"44.1kHz stereo `audio.ogg` + OpenTaiko `chart.tja`)."
+        f"44.1kHz stereo `audio.ogg` + OpenTaiko `chart.tja`).{installed_note}"
     )
 
     return (
@@ -428,6 +442,15 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                             label="YouTube Cookies From Browser",
                             info="Optional browser profile for age-restricted or login-gated YouTube videos.",
                         )
+                    with gr.Row():
+                        auto_install_opentaiko = gr.Checkbox(
+                            value=DEFAULT_OPENTAIKO_SONGS_DIR.exists(),
+                            label="Auto-put into OpenTaiko Hub (11 My Songs)",
+                        )
+                        install_dir_input = gr.Textbox(
+                            label="OpenTaiko Songs Destination",
+                            value=str(DEFAULT_OPENTAIKO_SONGS_DIR),
+                        )
 
                 generate_btn = gr.Button("Generate Playable Taiko Song Folder", variant="primary", size="lg")
                 status_md = gr.Markdown("Paste a YouTube link or upload audio, then click **Generate**.")
@@ -531,6 +554,8 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                 artist_override,
                 genre,
                 cookies_from_browser,
+                auto_install_opentaiko,
+                install_dir_input,
                 output_dir_state,
             ],
             outputs=[

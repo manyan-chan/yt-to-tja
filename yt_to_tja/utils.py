@@ -130,3 +130,16 @@ def zip_song_folder(song_dir: Path, zip_path: Path | None = None) -> Path:
                 arcname = Path(song_dir.name) / file_path.relative_to(song_dir)
                 zf.write(file_path, arcname.as_posix())
     return zip_path
+
+
+def install_song_folder(song_dir: Path, target_parent_dir: Path) -> Path:
+    """Copy a generated song folder into an OpenTaiko Songs directory (e.g. '11 My Songs')."""
+    song_dir = Path(song_dir).resolve()
+    target_parent_dir = Path(target_parent_dir)
+    if not song_dir.is_dir():
+        raise FileNotFoundError(f"Generated song folder not found: {song_dir}")
+
+    target_parent_dir.mkdir(parents=True, exist_ok=True)
+    dest_dir = target_parent_dir / song_dir.name
+    shutil.copytree(song_dir, dest_dir, dirs_exist_ok=True)
+    return dest_dir

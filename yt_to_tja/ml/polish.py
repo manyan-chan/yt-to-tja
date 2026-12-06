@@ -59,6 +59,243 @@ def _find_16th_clusters(arr: np.ndarray) -> List[List[int]]:
     return res
 
 
+def _bar_rhythm_mask(arr: np.ndarray, m_idx: int, ticks_per_meas: int = 48) -> Tuple[int, ...]:
+    """Return a color-agnostic rhythmic mask (0=empty, 1=hit, 2=roll/balloon) for one bar."""
+    seg = arr[m_idx * ticks_per_meas : (m_idx + 1) * ticks_per_meas]
+    return tuple(
+        1 if _is_hit(int(tk)) else (2 if TOK_ROLL_START <= int(tk) <= TOK_ROLL_CONT else 0)
+        for tk in seg
+    )
+
+
+def _enrich_oni_rhythmic_variety(
+    out: np.ndarray,
+    num_measures: int,
+    gogo_ranges: List[Tuple[int, int]],
+    flux: np.ndarray,
+    rms_t: np.ndarray,
+    low_t: np.ndarray,
+    high_t: np.ndarray,
+    end_tick: int,
+    ticks_per_meas: int = 48,
+    hard_cluster_count: Optional[int] = None,
+    bpm: float = 140.0,
+) -> int:
+    """Enrich sparse/monotonous Oni/Edit charts with audio-grounded 8th syncopation and odd 16th compounds.
+
+    Only activates when Oni/Edit has abnormally few 16th-note clusters relative to song length
+    or fewer clusters than Hard. Preserves Oni ergonomics: odd-length clusters (DDK/KKD/DKK/DDKDD),
+    mixed-color chunking, DDK->D / KKD->K exit-color contrast, >=0.5b Big-Note clearance,
+    and >=1.0b release after high-BPM Beat-4 pickups. Returns number of 16th clusters added.
+    """
+    T = min(len(out), end_tick)
+    if num_measures < 24 or T < 24 * ticks_per_meas:
+        return 0
+
+    high_bpm = bpm >= 180.0
+    roll_mask = _build_roll_mask(out)
+    gogo_set = {m for s_m, e_m in gogo_ranges for m in range(s_m, e_m + 1)}
+    max_bar = min(num_measures - 2, T // ticks_per_meas)
+
+    active_bars: List[int] = []
+    bar_hit_cnts: Dict[int, int] = {}
+    bar_rms = np.zeros(num_measures, dtype=np.float32)
+    for m in range(max_bar):
+        s_t = m * ticks_per_meas
+        e_t = s_t + ticks_per_meas
+        seg = out[s_t:e_t]
+        h_c = int(np.sum((seg >= TOK_DON) & (seg <= TOK_BIG_KA)))
+        bar_hit_cnts[m] = h_c
+        bar_rms[m] = float(np.mean(rms_t[s_t:e_t])) if e_t <= len(rms_t) else 0.0
+        if h_c > 0 and not np.any(roll_mask[s_t:e_t]):
+            active_bars.append(m)
+
+    n_active = len(active_bars)
+    if n_active < 16:
+        return 0
+
+    existing_clusters = _find_16th_clusters(out[:T])
+    cur_c = len(existing_clusters)
+    max_cap = max(14, int(round(0.55 * n_active)))
+    min_trigger = max(12, int(round(0.18 * n_active)))
+    goal_c = max(min_trigger, int(round(0.26 * n_active)))
+    if hard_cluster_count is not None and hard_cluster_count >= 10:
+        hard_floor = min(max_cap, max(min_trigger, int(round(1.10 * hard_cluster_count))))
+        min_trigger = max(min_trigger, hard_floor)
+        goal_c = max(goal_c, hard_floor)
+
+    if cur_c >= min_trigger:
+        return 0
+
+    pos_rms = bar_rms[bar_rms > 1e-4]
+    med_bar_rms = float(np.median(pos_rms)) if len(pos_rms) > 0 else 0.0
+
+    # Phase A: break flat quarter-note monotony (hits <= 4, all on quarter ticks) with audio-aligned 8th pickups
+    flat_q_bars: List[Tuple[float, int]] = []
+    for m in active_bars:
+        s_t = m * ticks_per_meas
+        seg = out[s_t : s_t + ticks_per_meas]
+        hit_offs = [idx for idx, tk in enumerate(seg) if _is_hit(int(tk))]
+        if 2 <= len(hit_offs) <= 4 and all((off % 12) == 0 for off in hit_offs):
+            if med_bar_rms > 1e-4 and float(bar_rms[m]) < 0.35 * med_bar_rms:
+                continue
+            prio = (1.2 if m in gogo_set else 0.0) + (0.4 if (m % 2 == 1) else 0.0) + float(np.max(flux[s_t : s_t + ticks_per_meas]))
+            flat_q_bars.append((prio, m))
+
+    if len(flat_q_bars) >= max(8, int(0.25 * n_active)):
+        flat_q_bars.sort(reverse=True)
+        pick_goal = max(0, len(flat_q_bars) - int(0.22 * n_active))
+        picked = 0
+        for _, m in flat_q_bars:
+            if picked >= pick_goal:
+                break
+            b = m * ticks_per_meas
+            # Prefer Beat 2.5 (18) or Beat 4.5 (42) — avoid touching Beat 1 or creating 16ths yet
+            cand_offs = sorted((18, 42, 30), key=lambda off: float(flux[b + off]), reverse=True)
+            for off in cand_offs:
+                t_pos = b + off
+                if t_pos + 6 >= T:
+                    continue
+                if np.any(roll_mask[max(0, t_pos - 6) : min(T, t_pos + 7)]):
+                    continue
+                if np.any((out[max(0, t_pos - 6) : min(T, t_pos + 7)] == TOK_BIG_DON) | (out[max(0, t_pos - 6) : min(T, t_pos + 7)] == TOK_BIG_KA)):
+                    continue
+                if any(_is_hit(int(out[k])) for k in range(max(0, t_pos - 5), min(T, t_pos + 6))):
+                    continue
+                col = 1 if float(high_t[t_pos]) > float(low_t[t_pos]) else 0
+                out[t_pos] = TOK_DON if col == 0 else TOK_KA
+                bar_hit_cnts[m] = bar_hit_cnts.get(m, 0) + 1
+                picked += 1
+                break
+
+    # Phase B: inject crisp odd-length Oni 16th compounds (DDK/DKK/KKD and occasional DDKDD)
+    cluster_bars: set[int] = {cl[0] // ticks_per_meas for cl in existing_clusters}
+    cluster_ticks: set[int] = {t for cl in existing_clusters for t in cl}
+    added = 0
+
+    def _can_place_oni_burst(t0: int, n_notes: int) -> bool:
+        span_end = t0 + 3 * (n_notes - 1)
+        if t0 < 3 or span_end + 6 >= T:
+            return False
+        off = t0 % ticks_per_meas
+        if (span_end % ticks_per_meas) > 42 and (span_end // ticks_per_meas) == (t0 // ticks_per_meas):
+            return False
+        if off > 36 and n_notes == 3:
+            return False
+        if off > 24 and n_notes >= 5:
+            return False
+        if np.any(roll_mask[max(0, t0 - 6) : min(T, span_end + 7)]):
+            return False
+        big_hi = min(T, span_end + (12 if high_bpm else 7))
+        if np.any((out[max(0, t0 - 6) : big_hi] == TOK_BIG_DON) | (out[max(0, t0 - 6) : big_hi] == TOK_BIG_KA)):
+            return False
+        # Do not merge with adjacent 16ths before t0 or after span_end
+        if _is_hit(int(out[t0 - 3])) or _is_hit(int(out[span_end + 3])):
+            return False
+        # Keep bursts clear of non-adjacent overlapping hits inside the burst
+        for k in range(t0 + 1, span_end):
+            if ((k - t0) % 3) != 0 and out[k] != TOK_EMPTY:
+                return False
+        # Space injected Oni clusters by >= 1 beat (12 ticks) from existing clusters
+        if any(ct in cluster_ticks for ct in range(max(0, t0 - 11), min(T, span_end + 12))):
+            return False
+        if high_bpm and (span_end % ticks_per_meas) >= 36 and (span_end + 6 < T) and _is_hit(int(out[span_end + 6])):
+            return False
+        return True
+
+    def _place_oni_burst(t0: int, pat: Tuple[int, ...]) -> None:
+        n_notes = len(pat)
+        span_end = t0 + 3 * (n_notes - 1)
+        for idx_n, col in enumerate(pat):
+            ti = t0 + 3 * idx_n
+            out[ti] = TOK_DON if col == 0 else TOK_KA
+            cluster_ticks.add(ti)
+        # Ensure crisp 16th rest after the burst
+        if span_end + 3 < T and out[span_end + 3] in (TOK_DON, TOK_KA):
+            out[span_end + 3] = TOK_EMPTY
+        # Reinforce DDK->D / KKD->K exit-color contrast on an immediately following standalone 8th landing
+        t_land = span_end + 6
+        if (
+            t_land < T
+            and _is_hit(int(out[t_land]))
+            and out[t_land] not in (TOK_BIG_DON, TOK_BIG_KA)
+            and (t_land % ticks_per_meas) != 0
+            and t_land not in cluster_ticks
+            and not any(_is_hit(int(out[k])) for k in range(span_end + 1, t_land))
+        ):
+            out[t_land] = _with_color(int(out[t_land]), 1 - pat[-1])
+
+    cands: List[Tuple[float, int, int]] = []
+    for m in active_bars:
+        if m in cluster_bars:
+            continue
+        if med_bar_rms > 1e-4 and float(bar_rms[m]) < 0.30 * med_bar_rms:
+            continue
+        in_gg = m in gogo_set
+        is_turn4 = (m % 4 == 3)
+        is_turn2 = (m % 4 == 1)
+        b = m * ticks_per_meas
+        h_c = bar_hit_cnts.get(m, 0)
+        if h_c < 2:
+            continue
+        offs = (24, 0, 36) if not high_bpm else (24, 0)
+        best_off = -1
+        best_sc = -1e9
+        for off in offs:
+            t0 = b + off
+            if not _can_place_oni_burst(t0, 3):
+                continue
+            anchor_b = 0.50 if _is_hit(int(out[t0])) else 0.0
+            f_sc = float(flux[t0] + flux[t0 + 3] + flux[t0 + 6])
+            prio = (1.5 if in_gg else 0.0) + (0.9 if is_turn4 else (0.45 if is_turn2 else 0.0))
+            flat_b = 0.45 if h_c <= 4 else 0.0
+            sc = prio + anchor_b + flat_b + f_sc
+            if sc > best_sc:
+                best_sc = sc
+                best_off = off
+        if best_off >= 0:
+            cands.append((best_sc, m, best_off))
+
+    cands.sort(reverse=True)
+    motifs_3_b1 = ((0, 0, 1), (0, 1, 1))  # DDK, DKK (Beat-1 Don preserved)
+    motifs_3_mid = ((0, 0, 1), (1, 1, 0), (0, 1, 1))  # DDK, KKD, DKK
+    motifs_5 = ((0, 0, 1, 0, 0), (1, 1, 0, 1, 1), (0, 0, 1, 1, 0))
+    for _, m, off in cands:
+        if cur_c >= goal_c:
+            break
+        t0 = m * ticks_per_meas + off
+        # Occasional 5-note compound in Go-Go at Beat 3 on < 185 BPM
+        use_5 = (
+            (m in gogo_set)
+            and off == 24
+            and bpm < 185.0
+            and (added % 5 == 2)
+            and _can_place_oni_burst(t0, 5)
+        )
+        if use_5:
+            c0 = _color_of(int(out[t0])) if _is_hit(int(out[t0])) else (1 if float(high_t[t0]) > float(low_t[t0]) else 0)
+            pat5 = next((p for p in motifs_5 if p[0] == c0), motifs_5[0])
+            _place_oni_burst(t0, pat5)
+            cluster_bars.add(m)
+            cur_c += 1
+            added += 1
+            continue
+        if not _can_place_oni_burst(t0, 3):
+            continue
+        if off == 0:
+            pat3 = motifs_3_b1[added % len(motifs_3_b1)]
+        else:
+            c0 = _color_of(int(out[t0])) if _is_hit(int(out[t0])) else (1 if float(high_t[t0]) > float(low_t[t0]) else 0)
+            opts = [p for p in motifs_3_mid if p[0] == c0]
+            pat3 = opts[added % len(opts)] if opts else motifs_3_mid[added % len(motifs_3_mid)]
+        _place_oni_burst(t0, pat3)
+        cluster_bars.add(m)
+        cur_c += 1
+        added += 1
+
+    return added
+
+
 def _enforce_big_note_clearance_and_budget(
     out: np.ndarray,
     diff_name: str,
@@ -1078,6 +1315,331 @@ def _enforce_hard_continuous_chain_cap(
                 streak = [t_s for t_s in streak if t_s >= tail_e]
 
 
+def _relieve_bar_repetition(
+    out: np.ndarray,
+    diff_name: str,
+    num_measures: int,
+    flux: np.ndarray,
+    low_t: np.ndarray,
+    high_t: np.ndarray,
+    big_cap: float,
+    rms_t: np.ndarray,
+    ticks_per_meas: int = 48,
+    bpm: float = 140.0,
+    end_tick: Optional[int] = None,
+) -> bool:
+    """Break consecutive identical-bar and identical-rhythm sparse/quarter-note streaks.
+
+    Catches both exact bar repeats (e.g. `1, 1, 1` or `1222, 1222, 1222, 1222`) and
+    color-agnostic rhythmic loops (e.g. `1, 1, 2, 1` or `1222, 1222, 1221, 1222`) without
+    disturbing the final closing bar or breaking course ergonomic constraints.
+    Returns True if any measure was modified.
+    """
+    T = len(out) if end_tick is None else min(len(out), end_tick)
+    if T < ticks_per_meas or num_measures < 3:
+        return False
+
+    roll_mask = _build_roll_mask(out)
+    nonzero = np.where((out[:T] != TOK_EMPTY) & (out[:T] != TOK_ROLL_CONT))[0]
+    finale_m = (int(nonzero[-1]) // ticks_per_meas) if len(nonzero) > 0 else num_measures
+    max_m = min(num_measures, finale_m, T // ticks_per_meas)
+
+    def _bar_sig(m_idx: int) -> Tuple[int, ...]:
+        return tuple(int(x) for x in out[m_idx * ticks_per_meas : (m_idx + 1) * ticks_per_meas])
+
+    sig_counts: Dict[Tuple[int, ...], int] = {}
+    for m_i in range(max_m):
+        s_i = _bar_sig(m_i)
+        sig_counts[s_i] = sig_counts.get(s_i, 0) + 1
+
+    easy_cadences: Tuple[Tuple[Tuple[int, int], ...], ...] = (
+        ((24, TOK_KA),),
+        ((36, TOK_DON),),
+        ((12, TOK_DON), (24, TOK_KA)),
+        ((24, TOK_DON), (36, TOK_KA)),
+        ((12, TOK_KA), (36, TOK_DON)),
+        ((0, TOK_BIG_DON), (24, TOK_DON)),
+        ((24, TOK_KA), (36, TOK_KA)),
+        ((12, TOK_DON), (36, TOK_KA)),
+    )
+    norm_offsets: Tuple[Tuple[int, ...], ...] = (
+        (36,),
+        (24,),
+        (12, 36),
+        (30,),
+        (24, 36),
+        (18, 36),
+    )
+
+    var_cursor = 0
+    streak = 1
+    rhythm_streak = 1
+    prev_sig: Optional[Tuple[int, ...]] = None
+    prev_rhy: Optional[Tuple[int, ...]] = None
+    changed_any = False
+
+    for m in range(max_m):
+        sig = _bar_sig(m)
+        m_start = m * ticks_per_meas
+        hit_offs = [idx for idx, tk in enumerate(sig) if _is_hit(tk)]
+        has_hits = len(hit_offs) > 0
+        has_roll = any(TOK_ROLL_START <= tk <= TOK_ROLL_CONT for tk in sig)
+        if not has_hits or has_roll:
+            prev_sig = None
+            prev_rhy = None
+            streak = 0
+            rhythm_streak = 0
+            continue
+
+        rhy = _bar_rhythm_mask(out, m, ticks_per_meas)
+        if prev_sig is not None and sig == prev_sig:
+            streak += 1
+        else:
+            streak = 1
+            prev_sig = sig
+
+        if prev_rhy is not None and rhy == prev_rhy:
+            rhythm_streak += 1
+        else:
+            rhythm_streak = 1
+            prev_rhy = rhy
+
+        is_sparse_bare = len(hit_offs) <= 1
+        is_flat_quarter = (2 <= len(hit_offs) <= 4) and all((off % 12) == 0 for off in hit_offs)
+        sig_count_thresh = max(6, int(round(0.10 * num_measures)))
+
+        if diff_name == "Easy":
+            need_vary = (
+                streak >= 3
+                or (is_sparse_bare and rhythm_streak >= 3)
+                or ((m % 4 == 3) and sig_counts.get(sig, 0) >= sig_count_thresh)
+            )
+        elif diff_name == "Normal":
+            need_vary = (
+                streak >= 4
+                or ((len(hit_offs) <= 2 or is_flat_quarter) and rhythm_streak >= 4)
+                or ((m % 4 == 3) and sig_counts.get(sig, 0) >= sig_count_thresh)
+            )
+        elif diff_name == "Hard":
+            need_vary = streak >= 4 or ((is_sparse_bare or is_flat_quarter) and rhythm_streak >= 4)
+        else:
+            need_vary = streak >= 4 or ((is_sparse_bare or is_flat_quarter) and rhythm_streak >= 4)
+
+        if not need_vary:
+            continue
+
+        varied = False
+        if diff_name == "Easy":
+            best_cand: Optional[Tuple[int, List[Tuple[int, int]]]] = None
+            for k_c in range(len(easy_cadences)):
+                cad = easy_cadences[(var_cursor + k_c) % len(easy_cadences)]
+                ok = True
+                trial = list(sig)
+                for off_t, tk_new in cad:
+                    t_abs = m_start + off_t
+                    if np.any(roll_mask[max(0, t_abs - 12) : min(len(out), t_abs + 12)]):
+                        ok = False
+                        break
+                    if tk_new in (TOK_BIG_DON, TOK_BIG_KA):
+                        if any(_is_hit(int(out[k])) for k in range(t_abs + 1, min(len(out), t_abs + 6))):
+                            ok = False
+                            break
+                    elif trial[off_t] == TOK_EMPTY:
+                        if any(_is_hit(int(out[k])) for k in range(max(0, t_abs - 11), min(len(out), t_abs + 12))):
+                            ok = False
+                            break
+                    trial[off_t] = tk_new
+                trial_sig = tuple(trial)
+                if ok and trial_sig != sig:
+                    score_use = sig_counts.get(trial_sig, 0)
+                    if best_cand is None or score_use < best_cand[0]:
+                        best_cand = (score_use, list(cad))
+                        if score_use == 0:
+                            break
+            if best_cand is not None:
+                sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                for off_t, tk_new in best_cand[1]:
+                    out[m_start + off_t] = tk_new
+                new_sig = _bar_sig(m)
+                sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                var_cursor += 1
+                varied = True
+        elif diff_name == "Normal":
+            # When stuck in flat quarter-note rhythm streaks, break the rhythmic skeleton (add an 8th pickup or drop a weak quarter)
+            if is_flat_quarter and rhythm_streak >= 4:
+                for off_8 in sorted((18, 30, 42), key=lambda o: float(flux[m_start + o]), reverse=True):
+                    t_abs = m_start + off_8
+                    if out[t_abs] == TOK_EMPTY and _can_insert_clean_hit(out, roll_mask, t_abs, min_spacing=6, min_roll_clear=12, max_8th_chain=4):
+                        sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                        out[t_abs] = TOK_KA if float(high_t[t_abs]) > float(low_t[t_abs]) else TOK_DON
+                        new_sig = _bar_sig(m)
+                        sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                        var_cursor += 1
+                        varied = True
+                        break
+                if not varied:
+                    for off_drop in (12, 36, 24):
+                        t_abs = m_start + off_drop
+                        if _is_hit(int(out[t_abs])) and out[t_abs] not in (TOK_BIG_DON, TOK_BIG_KA) and len(hit_offs) >= 3:
+                            sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                            out[t_abs] = TOK_EMPTY
+                            new_sig = _bar_sig(m)
+                            sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                            var_cursor += 1
+                            varied = True
+                            break
+            if not varied:
+                for k_c in range(len(norm_offsets)):
+                    offs = norm_offsets[(var_cursor + k_c) % len(norm_offsets)]
+                    trial = list(sig)
+                    changed = False
+                    for off_t in offs:
+                        t_abs = m_start + off_t
+                        if _is_hit(trial[off_t]) and trial[off_t] not in (TOK_BIG_DON, TOK_BIG_KA) and len(hit_offs) >= 2:
+                            trial[off_t] = TOK_KA if _color_of(trial[off_t]) == 0 else TOK_DON
+                            changed = True
+                        elif trial[off_t] == TOK_EMPTY and off_t in (18, 24, 30, 36):
+                            if _can_insert_clean_hit(out, roll_mask, t_abs, min_spacing=6, min_roll_clear=12, max_8th_chain=4):
+                                trial[off_t] = TOK_KA if (off_t in (30, 36)) else TOK_DON
+                                changed = True
+                    trial_sig = tuple(trial)
+                    if changed and trial_sig != sig and sig_counts.get(trial_sig, 0) < sig_counts.get(sig, 1):
+                        sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                        out[m_start : m_start + ticks_per_meas] = trial
+                        sig_counts[trial_sig] = sig_counts.get(trial_sig, 0) + 1
+                        var_cursor += 1
+                        varied = True
+                        break
+        elif diff_name == "Hard":
+            can_tail = not np.any(roll_mask[max(0, m_start + 18) : min(len(out), m_start + 48)])
+            no_tail_big = not np.any(
+                (out[max(0, m_start + 18) : min(len(out), m_start + 54)] == TOK_BIG_DON)
+                | (out[max(0, m_start + 18) : min(len(out), m_start + 54)] == TOK_BIG_KA)
+            )
+            if can_tail and no_tail_big and (var_cursor % 2 == 0 or streak >= 4):
+                tail_col = 1 if _color_of(int(out[m_start])) == 0 else 0
+                tk_t = TOK_DON if tail_col == 0 else TOK_KA
+                sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                if bpm >= 180.0 and out[m_start + 18] in (TOK_DON, TOK_KA) and not _is_hit(int(out[m_start + 15])):
+                    out[m_start + 18] = TOK_EMPTY
+                out[m_start + 24 : m_start + 48] = TOK_EMPTY
+                out[m_start + 24] = tk_t
+                out[m_start + 27] = tk_t
+                out[m_start + 30] = tk_t
+                new_sig = _bar_sig(m)
+                sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                var_cursor += 1
+                varied = True
+            elif can_tail and no_tail_big:
+                # Alternate turnaround with an 8th-note syncopated pickup on Beat 2.5 / Beat 4
+                for off_p in (18, 30, 42):
+                    t_abs = m_start + off_p
+                    if out[t_abs] == TOK_EMPTY and _can_insert_clean_hit(out, roll_mask, t_abs, min_spacing=6, min_roll_clear=6):
+                        sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                        col = 1 if float(high_t[t_abs]) > float(low_t[t_abs]) else 0
+                        out[t_abs] = TOK_DON if col == 0 else TOK_KA
+                        new_sig = _bar_sig(m)
+                        sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                        var_cursor += 1
+                        varied = True
+                        break
+        else:
+            # Oni/Edit: break quarter-note/sparse rhythm monotony with an audio-aligned 8th pickup or 3-note burst
+            inserted_rhythm = False
+            if is_sparse_bare or is_flat_quarter:
+                can_burst = (
+                    not np.any(roll_mask[max(0, m_start + 18) : min(len(out), m_start + 48)])
+                    and not np.any(
+                        (out[max(0, m_start + 18) : min(len(out), m_start + 48)] == TOK_BIG_DON)
+                        | (out[max(0, m_start + 18) : min(len(out), m_start + 48)] == TOK_BIG_KA)
+                    )
+                    and not _is_hit(int(out[m_start + 21]))
+                    and not _is_hit(int(out[m_start + 33]))
+                )
+                if can_burst and (var_cursor % 2 == 0):
+                    sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                    c0 = _color_of(int(out[m_start + 24])) if _is_hit(int(out[m_start + 24])) else 0
+                    pat = (0, 0, 1) if c0 == 0 else (1, 1, 0)
+                    out[m_start + 24] = TOK_DON if pat[0] == 0 else TOK_KA
+                    out[m_start + 27] = TOK_DON if pat[1] == 0 else TOK_KA
+                    out[m_start + 30] = TOK_DON if pat[2] == 0 else TOK_KA
+                    if out[m_start + 36] in (TOK_DON, TOK_KA):
+                        out[m_start + 36] = _with_color(int(out[m_start + 36]), 1 - pat[2])
+                    new_sig = _bar_sig(m)
+                    sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                    var_cursor += 1
+                    varied = True
+                    inserted_rhythm = True
+                if not inserted_rhythm:
+                    cand_8ths = sorted((18, 42, 30), key=lambda off_p: float(flux[m_start + off_p]), reverse=True)
+                    for off_p in cand_8ths:
+                        t_abs = m_start + off_p
+                        if out[t_abs] != TOK_EMPTY:
+                            continue
+                        if np.any(roll_mask[max(0, t_abs - 6) : min(len(out), t_abs + 7)]):
+                            continue
+                        if np.any((out[max(0, t_abs - 6) : min(len(out), t_abs + 7)] == TOK_BIG_DON) | (out[max(0, t_abs - 6) : min(len(out), t_abs + 7)] == TOK_BIG_KA)):
+                            continue
+                        if any(_is_hit(int(out[k])) for k in range(max(0, t_abs - 5), min(len(out), t_abs + 6))):
+                            continue
+                        sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                        col = 1 if float(high_t[t_abs]) > float(low_t[t_abs]) else 0
+                        out[t_abs] = TOK_DON if col == 0 else TOK_KA
+                        new_sig = _bar_sig(m)
+                        sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                        var_cursor += 1
+                        varied = True
+                        inserted_rhythm = True
+                        break
+            if not inserted_rhythm:
+                tail_hits = [
+                    m_start + off_t
+                    for off_t in (36, 42)
+                    if _is_hit(int(out[m_start + off_t])) and out[m_start + off_t] not in (TOK_BIG_DON, TOK_BIG_KA)
+                ]
+                if tail_hits:
+                    opp_c = 1 - _color_of(int(out[tail_hits[0]]))
+                    sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                    for t_c in tail_hits:
+                        out[t_c] = _with_color(int(out[t_c]), opp_c)
+                    new_sig = _bar_sig(m)
+                    sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                    var_cursor += 1
+                    varied = True
+
+        if varied:
+            changed_any = True
+            prev_sig = _bar_sig(m)
+            prev_rhy = _bar_rhythm_mask(out, m, ticks_per_meas)
+            streak = 1
+            rhythm_streak = 1
+
+    # Break stuck 2-bar A-B-A-B-A-B loops (>= 3 full cycles = 6 bars) on Easy/Normal ONLY
+    if diff_name in ("Easy", "Normal"):
+        cycle_count = 0
+        for m in range(2, max_m):
+            sig_m = _bar_sig(m)
+            if not any(_is_hit(tk) for tk in sig_m) or any(TOK_ROLL_START <= tk <= TOK_ROLL_CONT for tk in sig_m):
+                cycle_count = 0
+                continue
+            if sig_m == _bar_sig(m - 2) and _bar_sig(m - 1) == _bar_sig(m - 3) if m >= 3 else False:
+                cycle_count += 1
+            else:
+                cycle_count = 0
+            if cycle_count >= 3:
+                m_start = m * ticks_per_meas
+                for off_t in (36, 24, 12):
+                    t_cand = m_start + off_t
+                    if _is_hit(int(out[t_cand])) and out[t_cand] not in (TOK_BIG_DON, TOK_BIG_KA):
+                        out[t_cand] = TOK_KA if _color_of(int(out[t_cand])) == 0 else TOK_DON
+                        cycle_count = 0
+                        changed_any = True
+                        break
+
+    _enforce_big_note_clearance_and_budget(out, diff_name, big_cap, rms_t, ticks_per_meas)
+    return changed_any
+
+
 def _apply_musical_finale(
     out: np.ndarray,
     diff_name: str,
@@ -1565,6 +2127,9 @@ def _polish_ml_course_tokens(
                             c2 = 1 if (c0 == 0 and float(high_t[t2]) >= float(low_t[t2])) else (1 - c0)
                             out[t2] = TOK_DON if c2 == 0 else TOK_KA
                             odd_cnt += 1
+                        elif total_cnt < max(12, int(round(0.16 * num_measures))) and odd_ratio >= 0.72:
+                            # Keep sparse Oni 16th pickups intact when overall odd_ratio is already healthy
+                            continue
                         elif (t1 % 6) != 0 and out[t1] not in (TOK_BIG_DON, TOK_BIG_KA) and float(flux[t1]) < 0.90 * float(flux[t0]):
                             out[t1] = TOK_EMPTY
                             total_cnt -= 1
@@ -1714,6 +2279,23 @@ def _polish_ml_course_tokens(
                             out[land] = _with_color(int(out[land]), desired)
 
     # ------------------------------------------------------------------
+    # Pass 3c: Oni/Edit Rhythmic & Odd-Cluster Enrichment when Transformer is overly flat
+    # ------------------------------------------------------------------
+    if diff_name in ("Oni", "Edit") and num_measures >= 24:
+        _enrich_oni_rhythmic_variety(
+            out,
+            num_measures,
+            gogo_ranges,
+            flux,
+            rms_t,
+            low_t,
+            high_t,
+            end_tick=T,
+            ticks_per_meas=ticks_per_meas,
+            bpm=bpm,
+        )
+
+    # ------------------------------------------------------------------
     # Pass 4: Motif-Aware Beat-1 Don Anchoring & Oni Beat-4 vs Beat-2 Ka Balance
     # ------------------------------------------------------------------
     # 4a. Beat-1 Don anchoring: flip isolated/low-frequency Beat-1 Kas first; preserve coherent Ka-led motifs & Hard 16th clusters
@@ -1853,198 +2435,18 @@ def _polish_ml_course_tokens(
     # ------------------------------------------------------------------
     # Pass 5: Lower-Difficulty & Global Bar-Repetition Relief
     # ------------------------------------------------------------------
-    def _bar_sig(m_idx: int) -> Tuple[int, ...]:
-        return tuple(int(x) for x in out[m_idx * ticks_per_meas : (m_idx + 1) * ticks_per_meas])
-
-    # Track total occurrences of each bar signature so replacements cycle into fresh cadences
-    sig_counts: Dict[Tuple[int, ...], int] = {}
-    for m_i in range(num_measures):
-        if (m_i + 1) * ticks_per_meas <= T:
-            s_i = _bar_sig(m_i)
-            sig_counts[s_i] = sig_counts.get(s_i, 0) + 1
-
-    # Distinct Easy quarter-note phrase cadences (tick_offset, token)
-    easy_cadences: Tuple[Tuple[Tuple[int, int], ...], ...] = (
-        ((24, TOK_KA),),
-        ((36, TOK_DON),),
-        ((12, TOK_DON), (24, TOK_KA)),
-        ((24, TOK_DON), (36, TOK_KA)),
-        ((12, TOK_KA), (36, TOK_DON)),
-        ((0, TOK_BIG_DON), (24, TOK_DON)),
-        ((24, TOK_KA), (36, TOK_KA)),
-        ((12, TOK_DON), (36, TOK_KA)),
+    _relieve_bar_repetition(
+        out,
+        diff_name,
+        num_measures,
+        flux,
+        low_t,
+        high_t,
+        big_cap,
+        rms_t,
+        ticks_per_meas=ticks_per_meas,
+        bpm=bpm,
     )
-    # Distinct Normal/Hard phrase-end variation recipes (beat offsets to flip/accent)
-    norm_offsets: Tuple[Tuple[int, ...], ...] = (
-        (36,),
-        (24,),
-        (12, 36),
-        (30,),
-        (24, 36),
-        (18, 36),
-    )
-
-    var_cursor = 0
-    streak = 1
-    prev_sig: Optional[Tuple[int, ...]] = None
-    for m in range(num_measures):
-        if (m + 1) * ticks_per_meas > T:
-            break
-        sig = _bar_sig(m)
-        m_start = m * ticks_per_meas
-        has_hits = any(_is_hit(tk) for tk in sig)
-        has_roll = any(TOK_ROLL_START <= tk <= TOK_ROLL_CONT for tk in sig)
-        if not has_hits or has_roll:
-            prev_sig = None
-            streak = 0
-            continue
-        if prev_sig is not None and sig == prev_sig:
-            streak += 1
-        else:
-            streak = 1
-            prev_sig = sig
-
-        # Vary Easy bare-bar streaks (>=3), Normal stuck streaks (>=4 or length-scaled heavy repeats),
-        # and Hard/Oni/Edit ONLY when genuinely stuck in >=4 identical consecutive bars (preserves A-A-A-B!)
-        sig_count_thresh = max(6, int(round(0.10 * num_measures)))
-        if diff_name == "Easy":
-            need_vary = streak >= 3 or ((m % 4 == 3) and sig_counts.get(sig, 0) >= sig_count_thresh)
-        elif diff_name == "Normal":
-            need_vary = streak >= 4 or ((m % 4 == 3) and sig_counts.get(sig, 0) >= sig_count_thresh)
-        else:
-            need_vary = streak >= 4
-        if need_vary:
-            varied = False
-            if diff_name == "Easy":
-                # Try distinct cadences cycling from var_cursor; pick one that is safe and least used
-                best_cand: Optional[Tuple[int, List[Tuple[int, int]]]] = None
-                for k_c in range(len(easy_cadences)):
-                    cad = easy_cadences[(var_cursor + k_c) % len(easy_cadences)]
-                    ok = True
-                    trial = list(sig)
-                    for off_t, tk_new in cad:
-                        t_abs = m_start + off_t
-                        if np.any(roll_mask[max(0, t_abs - 12) : min(T, t_abs + 12)]):
-                            ok = False
-                            break
-                        if tk_new in (TOK_BIG_DON, TOK_BIG_KA):
-                            # Respect big-note >=0.5b clearance
-                            if any(_is_hit(int(out[k])) for k in range(t_abs + 1, min(T, t_abs + 6))):
-                                ok = False
-                                break
-                        elif trial[off_t] == TOK_EMPTY:
-                            # Keep clean quarter-note spacing (no hit within <12 ticks)
-                            if any(_is_hit(int(out[k])) for k in range(max(0, t_abs - 11), min(T, t_abs + 12))):
-                                ok = False
-                                break
-                        trial[off_t] = tk_new
-                    trial_sig = tuple(trial)
-                    if ok and trial_sig != sig:
-                        score_use = sig_counts.get(trial_sig, 0)
-                        if best_cand is None or score_use < best_cand[0]:
-                            best_cand = (score_use, list(cad))
-                            if score_use == 0:
-                                break
-                if best_cand is not None:
-                    sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
-                    for off_t, tk_new in best_cand[1]:
-                        out[m_start + off_t] = tk_new
-                    new_sig = _bar_sig(m)
-                    sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
-                    var_cursor += 1
-                    varied = True
-            elif diff_name == "Normal":
-                # Cycle distinct Normal beat/8th turnarounds (flipping colors or adding a clean Beat-4 pickup)
-                for k_c in range(len(norm_offsets)):
-                    offs = norm_offsets[(var_cursor + k_c) % len(norm_offsets)]
-                    trial = list(sig)
-                    changed = False
-                    for off_t in offs:
-                        t_abs = m_start + off_t
-                        if _is_hit(trial[off_t]) and trial[off_t] not in (TOK_BIG_DON, TOK_BIG_KA):
-                            trial[off_t] = TOK_KA if _color_of(trial[off_t]) == 0 else TOK_DON
-                            changed = True
-                        elif trial[off_t] == TOK_EMPTY and off_t in (24, 30, 36) and not np.any(
-                            roll_mask[max(0, t_abs - 12) : min(T, t_abs + 12)]
-                        ):
-                            trial[off_t] = TOK_KA if (off_t == 36) else TOK_DON
-                            changed = True
-                    trial_sig = tuple(trial)
-                    if changed and trial_sig != sig and sig_counts.get(trial_sig, 0) < sig_counts.get(sig, 1):
-                        sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
-                        out[m_start : m_start + ticks_per_meas] = trial
-                        sig_counts[trial_sig] = sig_counts.get(trial_sig, 0) + 1
-                        var_cursor += 1
-                        varied = True
-                        break
-            else:
-                # Hard / Oni / Edit stuck >=4 identical bars: apply a clean pattern-level Beat-3/4 turnaround
-                # (Hard: crisp 3-note single-color 16th burst + breath; Oni: 2-note answering Beat-4 cell)
-                if diff_name == "Hard" and not np.any(roll_mask[max(0, m_start + 18) : min(T, m_start + 48)]):
-                    tail_col = 1 if _color_of(int(out[m_start])) == 0 else 0
-                    tk_t = TOK_DON if tail_col == 0 else TOK_KA
-                    sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
-                    if (
-                        bpm >= 180.0
-                        and out[m_start + 18] in (TOK_DON, TOK_KA)
-                        and not _is_hit(int(out[m_start + 15]))
-                    ):
-                        out[m_start + 18] = TOK_EMPTY
-                    out[m_start + 24 : m_start + 48] = TOK_EMPTY
-                    out[m_start + 24] = tk_t
-                    out[m_start + 27] = tk_t
-                    out[m_start + 30] = tk_t
-                    new_sig = _bar_sig(m)
-                    sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
-                    var_cursor += 1
-                    varied = True
-                else:
-                    # Oni/Edit: flip a clean 2-note Beat-4 cell if hits exist, preserving 16th cohesion
-                    tail_hits = [
-                        m_start + off_t
-                        for off_t in (36, 42)
-                        if _is_hit(int(out[m_start + off_t])) and out[m_start + off_t] not in (TOK_BIG_DON, TOK_BIG_KA)
-                    ]
-                    if tail_hits:
-                        opp_c = 1 - _color_of(int(out[tail_hits[0]]))
-                        sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
-                        for t_c in tail_hits:
-                            out[t_c] = _with_color(int(out[t_c]), opp_c)
-                        new_sig = _bar_sig(m)
-                        sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
-                        var_cursor += 1
-                        varied = True
-            if varied:
-                prev_sig = _bar_sig(m)
-                streak = 1
-
-    # Break stuck 2-bar A-B-A-B-A-B loops (>= 3 full cycles = 6 bars) on Easy/Normal ONLY
-    # (Hard intentionally preserves repeating 2-bar & 4-bar motifs!)
-    if diff_name in ("Easy", "Normal"):
-        cycle_count = 0
-        for m in range(2, num_measures):
-            if (m + 1) * ticks_per_meas > T:
-                break
-            sig_m = _bar_sig(m)
-            if not any(_is_hit(tk) for tk in sig_m) or any(TOK_ROLL_START <= tk <= TOK_ROLL_CONT for tk in sig_m):
-                cycle_count = 0
-                continue
-            if sig_m == _bar_sig(m - 2) and _bar_sig(m - 1) == _bar_sig(m - 3) if m >= 3 else False:
-                cycle_count += 1
-            else:
-                cycle_count = 0
-            if cycle_count >= 3:
-                m_start = m * ticks_per_meas
-                for off_t in (36, 24, 12):
-                    t_cand = m_start + off_t
-                    if _is_hit(int(out[t_cand])) and out[t_cand] not in (TOK_BIG_DON, TOK_BIG_KA):
-                        out[t_cand] = TOK_KA if _color_of(int(out[t_cand])) == 0 else TOK_DON
-                        cycle_count = 0
-                        break
-
-    # Re-verify Big-Note clearance, running-8th guard, & budget cap after Pass 5
-    # (Easy repetition relief can inject TOK_BIG_DON and Normal relief can insert hits near big notes)
-    _enforce_big_note_clearance_and_budget(out, diff_name, big_cap, rms_t, ticks_per_meas)
 
     # ------------------------------------------------------------------
     # Pass 5b: Phrase-Aware Monochrome Run Breaker (Eliminates boring 15-60 note Don walls)
@@ -2686,16 +3088,23 @@ def _reconcile_ml_course_suite(
             elif n_cnt > int(0.52 * o_cnt):
                 n_hits = np.where((n_arr >= TOK_DON) & (n_arr <= TOK_BIG_KA))[0]
                 last_n = int(n_hits[-1])
+                n_bar_cnts = np.array(
+                    [int(np.sum((n_arr[m_i * ticks_per_meas : min(T, (m_i + 1) * ticks_per_meas)] >= TOK_DON) & (n_arr[m_i * ticks_per_meas : min(T, (m_i + 1) * ticks_per_meas)] <= TOK_BIG_KA))) for m_i in range(num_measures)],
+                    dtype=np.int64,
+                )
                 removable = []
                 for t in n_hits:
                     ti = int(t)
                     if ti == last_n or (ti % ticks_per_meas) == 0 or n_arr[ti] in (TOK_BIG_DON, TOK_BIG_KA):
                         continue
-                    in_gg = 1 if (ti // ticks_per_meas) in gogo_set else 0
+                    m_i = ti // ticks_per_meas
+                    in_gg = 1 if m_i in gogo_set else 0
                     is_q = 1 if (ti % 12) == 0 else 0
-                    removable.append((in_gg, is_q, float(flux[ti]), ti))
+                    # Prefer thinning 3+ hit bars before stripping 2-hit bars down to bare 1-hit bars
+                    lone_pen = 1 if n_bar_cnts[m_i] <= 2 else 0
+                    removable.append((in_gg, lone_pen, is_q, float(flux[ti]), ti))
                 removable.sort()
-                for _, _, _, ti in removable[: max(0, n_cnt - max_n)]:
+                for _, _, _, _, ti in removable[: max(0, n_cnt - max_n)]:
                     n_arr[ti] = TOK_EMPTY
                     modified.add("Normal")
 
@@ -2735,13 +3144,20 @@ def _reconcile_ml_course_suite(
             elif e_cnt > int(0.34 * o_cnt):
                 e_hits = np.where((e_arr >= TOK_DON) & (e_arr <= TOK_BIG_KA))[0]
                 last_e = int(e_hits[-1])
+                e_bar_cnts = np.array(
+                    [int(np.sum((e_arr[m_i * ticks_per_meas : min(T, (m_i + 1) * ticks_per_meas)] >= TOK_DON) & (e_arr[m_i * ticks_per_meas : min(T, (m_i + 1) * ticks_per_meas)] <= TOK_BIG_KA))) for m_i in range(num_measures)],
+                    dtype=np.int64,
+                )
                 removable = []
                 for t in e_hits:
                     ti = int(t)
                     if ti == last_e or (ti % ticks_per_meas) == 0 or e_arr[ti] in (TOK_BIG_DON, TOK_BIG_KA):
                         continue
-                    in_gg = 1 if (ti // ticks_per_meas) in gogo_set else 0
-                    removable.append((in_gg, 0, float(flux[ti]), ti))
+                    m_i = ti // ticks_per_meas
+                    in_gg = 1 if m_i in gogo_set else 0
+                    # Avoid stripping 2-note bars down to bare 1-note bars while 3+ note bars remain
+                    lone_pen = 1 if e_bar_cnts[m_i] <= 2 else 0
+                    removable.append((in_gg, lone_pen, float(flux[ti]), ti))
                 removable.sort()
                 for _, _, _, ti in removable[: max(0, e_cnt - max_e)]:
                     e_arr[ti] = TOK_EMPTY
@@ -2850,7 +3266,43 @@ def _reconcile_ml_course_suite(
         ) > 0:
             modified.add("Hard")
 
-    # Re-check cross-difficulty note ratios after Go-Go lift & Hard combo edits (ensures Hard/Oni <= 0.74 etc.)
+    # Post-reconcile bare-chain & rhythm-skeleton repetition relief (after thinning & Go-Go edits)
+    big_caps = {"Easy": 0.20, "Normal": 0.14, "Hard": 0.10, "Oni": 0.08, "Edit": 0.06}
+    for cname in ordered_difficulties:
+        if _relieve_bar_repetition(
+            polished_map[cname],
+            cname,
+            num_measures,
+            flux,
+            low_t,
+            high_t,
+            big_caps.get(cname, 0.08),
+            rms_t,
+            ticks_per_meas=ticks_per_meas,
+            bpm=bpm,
+            end_tick=finale_ticks.get(cname, T),
+        ):
+            modified.add(cname)
+
+    # Cross-course Oni rhythmic variety & 16th-cluster check against Hard (after Hard repetition relief!)
+    if oni_arr is not None and num_measures >= 24:
+        hard_c_cnt = len(_find_16th_clusters(polished_map["Hard"])) if "Hard" in polished_map else 0
+        if _enrich_oni_rhythmic_variety(
+            oni_arr,
+            num_measures,
+            gogo_ranges,
+            flux,
+            rms_t,
+            low_t,
+            high_t,
+            end_tick=finale_ticks.get("Oni", T),
+            ticks_per_meas=ticks_per_meas,
+            hard_cluster_count=hard_c_cnt,
+            bpm=bpm,
+        ) > 0:
+            modified.add("Oni")
+
+    # Re-check cross-difficulty note ratios after Go-Go lift, enrichment & repetition edits (ensures Hard/Oni <= 0.74 etc.)
     _enforce_ratio_bounds()
 
     for cname in modified:

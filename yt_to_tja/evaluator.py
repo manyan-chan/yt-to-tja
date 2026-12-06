@@ -87,6 +87,8 @@ class CourseEvalMetrics:
     max_fast_chain: int = 0
     dominant_bpm: float = 0.0
     leading_blip_gap_bars: int = 0
+    max_bare_single_streak: int = 0
+    max_flat_quarter_rhythm_streak: int = 0
 
 
 @dataclass
@@ -238,6 +240,8 @@ def _evaluate_single_course(
     big_per_bar: List[int] = []
     bar_hit_counts: List[int] = []
     bar_has_any_event: List[bool] = []
+    bare_single_flags: List[bool] = []
+    flat_quarter_rhy_sigs: List[Optional[Tuple[int, ...]]] = []
     gogo_sec = 0.0
     nongogo_sec = 0.0
     gogo_active_sec = 0.0
@@ -320,9 +324,24 @@ def _evaluate_single_course(
 
         has_hits_in_bar = any(c in "1234" for c in raw_chars)
         has_roll_in_bar = any(c in "56789" for c in raw_chars)
+        n_hits_bar = sum(1 for c in raw_chars if c in "1234")
         big_per_bar.append(sum(1 for c in raw_chars if c in "34"))
-        bar_hit_counts.append(sum(1 for c in raw_chars if c in "1234"))
+        bar_hit_counts.append(n_hits_bar)
         bar_has_any_event.append(has_hits_in_bar or has_roll_in_bar)
+        bare_single_flags.append(n_hits_bar == 1 and not has_roll_in_bar)
+        flat_rhy_sig: Optional[Tuple[int, ...]] = None
+        if 2 <= n_hits_bar <= 4 and not has_roll_in_bar and n_chars > 0 and (4 % n_chars == 0 or n_chars % 4 == 0):
+            hit_q_pos = []
+            all_q = True
+            for ci, ch in enumerate(raw_chars):
+                if ch in "1234":
+                    if (ci * 4) % n_chars != 0:
+                        all_q = False
+                        break
+                    hit_q_pos.append((ci * 4) // n_chars)
+            if all_q and hit_q_pos:
+                flat_rhy_sig = tuple(hit_q_pos)
+        flat_quarter_rhy_sigs.append(flat_rhy_sig)
         if has_hits_in_bar:
             nonempty_raws.append(raw_chars)
         bar_dur = t_sec - m_start_sec
@@ -379,6 +398,29 @@ def _evaluate_single_course(
         mc = Counter(nonempty_raws)
         rep = sum(cnt for cnt in mc.values() if cnt >= 2)
         metrics.measure_repeat_rate = rep / float(len(nonempty_raws))
+
+    cur_bare = 0
+    for is_bare in bare_single_flags:
+        if is_bare:
+            cur_bare += 1
+            if cur_bare > metrics.max_bare_single_streak:
+                metrics.max_bare_single_streak = cur_bare
+        else:
+            cur_bare = 0
+
+    cur_fq = 0
+    prev_fq: Optional[Tuple[int, ...]] = None
+    for fq_sig in flat_quarter_rhy_sigs:
+        if fq_sig is not None and fq_sig == prev_fq:
+            cur_fq += 1
+        elif fq_sig is not None:
+            cur_fq = 1
+            prev_fq = fq_sig
+        else:
+            cur_fq = 0
+            prev_fq = None
+        if cur_fq > metrics.max_flat_quarter_rhythm_streak:
+            metrics.max_flat_quarter_rhythm_streak = cur_fq
 
     if gogo_sec + nongogo_sec > 0:
         metrics.gogo_time_share = gogo_sec / (gogo_sec + nongogo_sec)
@@ -752,6 +794,19 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
 
     # 3. Oni Ergonomics
     if oni:
+        if oni.active_measures >= 24 and oni.total_notes >= 120 and (
+            oni.level >= 6 or base_bpm >= 145.0 or (hard is not None and hard.cluster16_total >= 10)
+        ):
+            min_oni_c16 = max(8, hard.cluster16_total if (hard is not None and hard.cluster16_total >= 10) else 8)
+            checks.append(
+                RubricCheck(
+                    name="Oni 16th-Combo Phrasing Floor",
+                    category="Oni Ergonomics",
+                    passed=oni.cluster16_total >= min_oni_c16,
+                    value=f"{oni.cluster16_total} clusters",
+                    target=f">={min_oni_c16} clusters",
+                )
+            )
         if oni.cluster16_total >= 4:
             checks.append(
                 RubricCheck(
@@ -945,6 +1000,36 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
                     passed=cm.leading_blip_gap_bars < 4,
                     value=f"{cm.leading_blip_gap_bars} empty bars" if cm.leading_blip_gap_bars > 0 else "clean",
                     target="<4 empty bars",
+                )
+            )
+        if cname == "Easy" and cm.active_measures >= 16:
+            checks.append(
+                RubricCheck(
+                    name="Easy Max Bare Single-Note Bar Streak",
+                    category="Finale & Cohesion",
+                    passed=cm.max_bare_single_streak <= 4,
+                    value=f"{cm.max_bare_single_streak} bars",
+                    target="<=4 bars",
+                )
+            )
+        elif cname == "Normal" and cm.active_measures >= 24:
+            checks.append(
+                RubricCheck(
+                    name="Normal Max Bare Single-Note Bar Streak",
+                    category="Finale & Cohesion",
+                    passed=cm.max_bare_single_streak <= 3,
+                    value=f"{cm.max_bare_single_streak} bars",
+                    target="<=3 bars",
+                )
+            )
+        if cname in ("Normal", "Hard", "Oni") and cm.active_measures >= 24 and cm.total_notes >= 120:
+            checks.append(
+                RubricCheck(
+                    name=f"{cname} Max Flat Quarter-Note Bar Streak",
+                    category="Finale & Cohesion",
+                    passed=cm.max_flat_quarter_rhythm_streak <= 5,
+                    value=f"{cm.max_flat_quarter_rhythm_streak} bars",
+                    target="<=5 bars",
                 )
             )
     if oni and oni.active_measures >= 24 and oni.gogo_measures:

@@ -9,7 +9,7 @@ from yt_to_tja.analyzer import analyze_audio
 from yt_to_tja.config import ChartConfig, PipelineResult
 from yt_to_tja.downloader import download_youtube_audio, prepare_local_audio
 from yt_to_tja.generator import generate_tja, validate_tja
-from yt_to_tja.utils import check_ffmpeg, zip_song_folder
+from yt_to_tja.utils import check_ffmpeg, install_song_folder, zip_song_folder
 
 CHART_FILENAME = "chart.tja"
 ProgressCallback = Callable[[float, str], None]
@@ -25,6 +25,7 @@ def run_pipeline(
     cookies_file: Optional[Path] = None,
     cookies_from_browser: Optional[str] = None,
     create_zip: bool = True,
+    install_dir: Optional[Path] = None,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> PipelineResult:
     """Execute the full YT-to-TJA pipeline from YouTube URL or local audio file.
@@ -107,6 +108,12 @@ def run_pipeline(
             progress_callback(0.92, "Packaging song folder into .zip archive...")
         zip_path = zip_song_folder(song_dir)
 
+    installed_dir: Optional[Path] = None
+    if install_dir is not None:
+        if progress_callback:
+            progress_callback(0.96, f"Copying song folder to {install_dir}...")
+        installed_dir = install_song_folder(song_dir, Path(install_dir))
+
     if progress_callback:
         progress_callback(1.0, "Done! Song folder and chart.tja are ready.")
 
@@ -119,4 +126,5 @@ def run_pipeline(
         zip_path=zip_path,
         tja_content=tja_content,
         course_stats=course_stats,
+        installed_dir=installed_dir,
     )

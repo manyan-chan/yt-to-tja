@@ -1639,6 +1639,83 @@ def test_audio_grounded_don_ka_fidelity_in_polish():
         assert len(cols_cl) == 1, f"Hard 16th cluster became mixed-color after Beat-1 anchoring: {cl}"
 
 
+def test_reconcile_breaks_bare_single_note_chains_and_enriches_flat_oni():
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+    from yt_to_tja.ml.polish import _find_16th_clusters, _reconcile_ml_course_suite
+
+    nm = 40
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, 144:192] = 0.65
+    feats[:, -4] = 0.72
+    feats[:, -3] = 0.48
+    feats[:, -1] = 0.58
+    gogo_ranges = [(16, 27)]
+    cfg = ChartConfig(difficulties=["Easy", "Normal", "Hard", "Oni"], drumroll_sensitivity=0.0)
+
+    easy_raw = np.zeros(T, dtype=np.int64)
+    normal_raw = np.zeros(T, dtype=np.int64)
+    hard_raw = np.zeros(T, dtype=np.int64)
+    oni_raw = np.zeros(T, dtype=np.int64)
+
+    for m in range(nm - 1):
+        b = m * 48
+        # Easy: long bare Beat-1 chain (1, 1, 1, 1...)
+        easy_raw[b] = TOK_DON
+        # Normal: sparse quarter-note loop (1, 0, 2, 0...)
+        normal_raw[b] = TOK_DON
+        normal_raw[b + 24] = TOK_KA
+        # Hard: active 8th-note bars (polish will enrich 16th bursts)
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            hard_raw[b + off] = TOK_DON if off in (0, 12, 24) else TOK_KA
+        # Oni: boring flat quarter-note loop (1222, 1222, 1221, 1222...) with 0 16th clusters!
+        oni_raw[b + 0] = TOK_DON
+        oni_raw[b + 12] = TOK_KA
+        oni_raw[b + 24] = TOK_KA
+        oni_raw[b + 36] = TOK_DON if (m % 4 == 2) else TOK_KA
+
+    for arr in (easy_raw, normal_raw, hard_raw, oni_raw):
+        arr[(nm - 1) * 48] = TOK_BIG_DON
+
+    pol_map = {
+        cname: _polish_ml_course_tokens(arr, cname, nm, feats, gogo_ranges, cfg, bpm=166.0)
+        for cname, arr in (("Easy", easy_raw), ("Normal", normal_raw), ("Hard", hard_raw), ("Oni", oni_raw))
+    }
+    suite = _reconcile_ml_course_suite(pol_map, ["Easy", "Normal", "Hard", "Oni"], nm, feats, gogo_ranges, cfg, bpm=166.0)
+
+    lines = [
+        "TITLE:Monotony Regression",
+        "SUBTITLE:--Test",
+        "BPM:166.00",
+        "WAVE:audio.ogg",
+        "OFFSET:0.000",
+        "DEMOSTART:10.00",
+        "GENRE:Variety",
+        "SCOREMODE:2",
+        "",
+    ]
+    for cname, lvl, si in (("Easy", 3, 1600), ("Normal", 4, 1100), ("Hard", 5, 700), ("Oni", 7, 500)):
+        lines.extend([f"COURSE:{cname}", f"LEVEL:{lvl}", "BALLOON:", f"SCOREINIT:{si},{si * 3}", "SCOREDIFF:100", "", "#START"])
+        for m in range(nm):
+            lines.append(compress_measure_tokens(suite[cname][m * 48 : (m + 1) * 48]) + ",")
+        lines.extend(["#END", ""])
+    tja = "\n".join(lines)
+
+    assert validate_tja(tja) == []
+    rep = evaluate_tja_namco_quality(tja)
+    hard_c = len(_find_16th_clusters(suite["Hard"]))
+    oni_c = len(_find_16th_clusters(suite["Oni"]))
+    assert oni_c >= max(10, hard_c), f"Expected Oni 16th clusters ({oni_c}) >= max(10, Hard={hard_c})"
+    assert rep.courses["Easy"].max_bare_single_streak <= 4
+    assert rep.courses["Normal"].max_bare_single_streak <= 3
+    assert rep.courses["Oni"].max_flat_quarter_rhythm_streak <= 5
+    by_name = {c.name: c for c in rep.checks}
+    assert by_name["Oni 16th-Combo Phrasing Floor"].passed
+    assert by_name["Easy Max Bare Single-Note Bar Streak"].passed
+    assert by_name["Oni Max Flat Quarter-Note Bar Streak"].passed
+
+
+
 
 
 

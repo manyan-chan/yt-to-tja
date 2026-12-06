@@ -9,6 +9,7 @@ from typing import Dict, List, Optional, Tuple
 
 DIFFICULTY_ORDER = ("Easy", "Normal", "Hard", "Oni")
 ALL_DIFFICULTY_ORDER = ("Easy", "Normal", "Hard", "Oni", "Edit")
+DEFAULT_OPENTAIKO_SONGS_DIR = Path.home() / "AppData" / "Local" / "OpenTaiko Hub" / "Songs" / "11 My Songs"
 
 STEM_MODES = (
     "demucs",  # High Quality: Demucs (htdemucs) 4-stem separation (vocals, drums, bass, other) with HPSS fallback
@@ -308,3 +309,4 @@ class PipelineResult:
     zip_path: Optional[Path]
     tja_content: str
     course_stats: List[CourseStats]
+    installed_dir: Optional[Path] = None
