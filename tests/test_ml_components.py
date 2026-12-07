@@ -2657,6 +2657,263 @@ def test_global_gogo_head_stem_dropout_matches_fast_mode_inference():
     assert torch.allclose(ba_dropped[:, :, 96:100], ba_stems[:, :, 96:100])
 
 
+def test_hard_16th_combos_require_audio_coherence_and_bridge() -> None:
+    """Injected Hard 111/222 clusters require subdivision flux and preserve/add a lead-in bridge."""
+    from yt_to_tja.ml import TOK_BIG_DON, TOK_DON, TOK_KA
+    from yt_to_tja.ml.polish import _enrich_hard_16th_combos, _find_16th_clusters
+
+    nm = 32
+    T = nm * 48
+    # 1. Flat quarter-note bars with flux ONLY on quarter beats (zero 16th-subdivision flux) -> no isolated 1110/2220
+    arr_flat = np.zeros(T, dtype=np.int64)
+    flux_q = np.zeros(T, dtype=np.float32)
+    for m in range(nm - 2):
+        for off in (0, 12, 24, 36):
+            arr_flat[m * 48 + off] = TOK_DON if off in (0, 24) else TOK_KA
+            flux_q[m * 48 + off] = 0.85
+    arr_flat[(nm - 2) * 48] = TOK_BIG_DON
+    low = np.full(T, 0.5, dtype=np.float32)
+    high = np.full(T, 0.5, dtype=np.float32)
+    added_flat = _enrich_hard_16th_combos(arr_flat, nm, [(8, 23)], flux_q, low, high, bpm=150.0)
+    assert added_flat == 0, f"Expected 0 111/222 injections without 16th-subdivision flux, got {added_flat}"
+
+    # 2. High-BPM (200 BPM) 8th-note bars WITH subdivision flux -> injected clusters keep a lead-in bridge
+    arr_200 = np.zeros(T, dtype=np.int64)
+    flux_sub = np.full(T, 0.6, dtype=np.float32)
+    for m in range(nm - 2):
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            arr_200[m * 48 + off] = TOK_DON if (off % 24 < 12) else TOK_KA
+    arr_200[(nm - 2) * 48] = TOK_BIG_DON
+    added_200 = _enrich_hard_16th_combos(arr_200, nm, [(8, 23)], flux_sub, low, high, bpm=200.0)
+    assert added_200 > 0
+    for cl in _find_16th_clusters(arr_200):
+        t0 = cl[0]
+        if t0 >= 12:
+            assert any(TOK_DON <= int(arr_200[k]) <= TOK_BIG_DON + 1 for k in range(t0 - 12, t0 - 5)), (
+                f"Injected 200 BPM cluster at {t0} lost its lead-in bridge"
+            )
+
+
+def test_oni_low_mono_combo_chains_and_hard_3x_triplets() -> None:
+    """Oni keeps mono clusters low and chains complex combos; Hard <180 BPM allows 3x triplets."""
+    from yt_to_tja.config import ChartConfig
+    from yt_to_tja.ml import AUDIO_FEAT_DIM, TOK_BIG_DON, TOK_DON, TOK_KA
+    from yt_to_tja.ml.polish import (
+        _color_of,
+        _dechain_hard_16th_clusters,
+        _find_16th_clusters,
+        _polish_ml_course_tokens,
+    )
+
+    # 1. Hard < 180 BPM allows 3x consecutive-beat triplets (1110 2220 1110), while dechaining a 4th
+    arr_h = np.zeros(8 * 48, dtype=np.int64)
+    for beat_t, tk in ((0, TOK_DON), (12, TOK_KA), (24, TOK_DON), (36, TOK_KA)):
+        arr_h[48 + beat_t] = tk
+        arr_h[48 + beat_t + 3] = tk
+        arr_h[48 + beat_t + 6] = tk
+    arr_h[7 * 48] = TOK_BIG_DON
+    _dechain_hard_16th_clusters(arr_h, ticks_per_meas=48, bpm=150.0)
+    cls_h = _find_16th_clusters(arr_h)
+    assert len(cls_h) == 3, f"Expected 3x triplets preserved at 150 BPM, got {len(cls_h)}: {cls_h}"
+
+    # 2. Oni diversifies excessive mono clusters (<= 18% Balanced) and chains complex Go-Go combos
+    nm = 28
+    T = nm * 48
+    arr_o = np.zeros(T, dtype=np.int64)
+    for m in range(nm - 2):
+        b = m * 48
+        # Lone mono 1110 on Beat 1 + 8ths on Beats 2..4
+        tk = TOK_DON if (m % 2 == 0) else TOK_KA
+        arr_o[b] = tk
+        arr_o[b + 3] = tk
+        arr_o[b + 6] = tk
+        for off in (12, 18, 24, 30, 36, 42):
+            arr_o[b + off] = TOK_DON if (off % 24 < 12) else TOK_KA
+    arr_o[(nm - 2) * 48] = TOK_BIG_DON
+    feats_o = np.zeros((T, AUDIO_FEAT_DIM), dtype=np.float32)
+    feats_o[:, 144:192] = 0.7
+    feats_o[:, 192] = 0.7
+    feats_o[:, 193] = 0.5
+    feats_o[:, 195] = 0.5
+
+    pol_o = _polish_ml_course_tokens(
+        arr_o,
+        "Oni",
+        nm,
+        feats_o,
+        [(8, 19)],
+        ChartConfig(),
+        bpm=155.0,
+        course_level=9,
+    )
+    cls_o = _find_16th_clusters(pol_o)
+    mono_o = [cl for cl in cls_o if len({_color_of(int(pol_o[t])) for t in cl}) == 1]
+    assert len(mono_o) / float(max(1, len(cls_o))) <= 0.20, (
+        f"Oni mono ratio too high: {len(mono_o)}/{len(cls_o)}"
+    )
+    # Go-Go bars should gain chained Beat-3 complex combos alongside Beat-1
+    gogo_cls = [cl for cl in cls_o if 8 <= (cl[0] // 48) <= 19]
+    assert len(gogo_cls) > 12, f"Expected chained complex combos in Oni Go-Go, got {len(gogo_cls)} clusters"
+
+
+def test_stem_aware_symmetry_intro_bursts_and_triplets() -> None:
+    """Verify stem-gated symmetry, per-course Hard intro phrasing, off-Beat-1/3 bursts, and 12th triplets."""
+    from yt_to_tja.config import ChartConfig
+    from yt_to_tja.ml import AUDIO_FEAT_DIM, TOK_BIG_DON, TOK_DON, TOK_EMPTY, TOK_KA
+    from yt_to_tja.ml.model import ModelConfig, TaikoChartTransformer
+    from yt_to_tja.ml.polish import (
+        _apply_audio_phrase_symmetry,
+        _cleanup_and_form_triplets,
+        _enrich_hard_16th_combos,
+        _extract_stem_signals,
+        _find_16th_clusters,
+        _find_triplet_clusters,
+        _reconcile_ml_course_suite,
+        detect_triplet_beat_mask,
+    )
+    from yt_to_tja.ml.tja_parser import compress_measure_tokens
+
+    # 1. Stem-gated _apply_audio_phrase_symmetry: identical Mel backing (0.99) but diverging vocal+drum flux must NOT clone
+    nm = 16
+    T = nm * 48
+    rng = np.random.default_rng(7)
+    feats = np.zeros((T, AUDIO_FEAT_DIM), dtype=np.float32)
+    base_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    for blk in range(4):
+        feats[blk * 4 * 48 : (blk + 1) * 4 * 48, :48] = base_mel
+    feats[:, 144:192] = 0.6
+    feats[:, 192] = 0.7
+    feats[:, 196] = 0.8  # drums_rms
+    feats[:, 199] = 0.8  # vocals_rms
+    # Phrase 0 (bars 0..3): vocals peak on beats 1 & 2; Phrase 2 (bars 8..11): vocals peak on beats 3 & 4
+    for m in range(4):
+        b = m * 48
+        feats[b : b + 24, 200] = 0.9
+        feats[b : b + 24, 203] = 0.9
+        feats[b + 24 : b + 48, 200] = 0.1
+        feats[b + 24 : b + 48, 203] = 0.1
+    for m in range(8, 12):
+        b = m * 48
+        feats[b : b + 24, 200] = 0.1
+        feats[b : b + 24, 203] = 0.1
+        feats[b + 24 : b + 48, 200] = 0.9
+        feats[b + 24 : b + 48, 203] = 0.9
+
+    toks = np.zeros(T, dtype=np.int64)
+    for m in range(4):
+        b = m * 48
+        toks[b], toks[b + 3], toks[b + 6] = TOK_DON, TOK_DON, TOK_DON
+    for m in range(8, 12):
+        b = m * 48
+        toks[b + 24], toks[b + 36] = TOK_KA, TOK_KA
+    _apply_audio_phrase_symmetry(toks, "Oni", nm, feats, [(0, 15)], ticks_per_meas=48, creativity="Balanced")
+    assert toks[8 * 48 + 3] == TOK_EMPTY and toks[8 * 48 + 24] == TOK_KA
+
+    # 2. Per-course Hard active intro phrasing even when Oni already starts at bar 0
+    nm_i = 24
+    T_i = nm_i * 48
+    feats_i = np.zeros((T_i, AUDIO_FEAT_DIM), dtype=np.float32)
+    feats_i[:, 144:192] = 0.45
+    feats_i[:, 192] = 0.65
+    feats_i[:, 199] = 0.75  # strong vocals in intro
+    feats_i[:, 203] = 0.55
+    feats_i[:, 210] = 0.85  # voc_dom high
+    # Vocal transient peaks at Beat 1 & Beat 2.5 & Beat 4 in intro bars 0..4
+    for m in range(5):
+        b = m * 48
+        feats_i[b + 18, 144:192] = 1.2
+        feats_i[b + 18, 203] = 1.4
+        feats_i[b + 18, 195] = 0.9
+        feats_i[b + 18, 193] = 0.2
+    oni_i = np.zeros(T_i, dtype=np.int64)
+    hard_i = np.zeros(T_i, dtype=np.int64)
+    for m in range(nm_i - 1):
+        b = m * 48
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            oni_i[b + off] = TOK_DON if off % 12 == 0 else TOK_KA
+        if m >= 5:
+            for off in (0, 12, 24, 30, 36):
+                hard_i[b + off] = TOK_DON if off in (0, 24) else TOK_KA
+    oni_i[(nm_i - 1) * 48] = TOK_BIG_DON
+    hard_i[(nm_i - 1) * 48] = TOK_BIG_DON
+    suite_i = _reconcile_ml_course_suite(
+        {"Hard": hard_i, "Oni": oni_i},
+        ["Hard", "Oni"],
+        nm_i,
+        feats_i,
+        [(12, 19)],
+        ChartConfig(difficulties=["Hard", "Oni"], drumroll_sensitivity=0.0),
+    )
+    hard_intro_hits = int(np.sum((suite_i["Hard"][: 5 * 48] >= TOK_DON) & (suite_i["Hard"][: 5 * 48] <= TOK_BIG_DON + 1)))
+    assert hard_intro_hits >= 10, f"Expected active Hard intro phrasing when Oni starts at bar 0, got {hard_intro_hits}"
+
+    # 3. Audio-peaked Hard 16th burst placement lands on Beat 2 (12) instead of blind Beat 1/3
+    nm_b = 28
+    T_b = nm_b * 48
+    arr_b = np.zeros(T_b, dtype=np.int64)
+    flux_b = np.full(T_b, 0.08, dtype=np.float32)
+    low_b = np.full(T_b, 0.5, dtype=np.float32)
+    high_b = np.full(T_b, 0.5, dtype=np.float32)
+    for m in range(nm_b - 2):
+        b = m * 48
+        for off in (0, 6, 12, 18, 24, 30, 36, 42):
+            arr_b[b + off] = TOK_DON if off in (0, 24) else TOK_KA
+        # Sharp transient burst specifically on Beat 2 (12, 15, 18)
+        flux_b[b + 12] = 0.9
+        flux_b[b + 15] = 1.2
+        flux_b[b + 18] = 1.2
+    arr_b[(nm_b - 2) * 48] = TOK_BIG_DON
+    added_b = _enrich_hard_16th_combos(arr_b, nm_b, [(8, 21)], flux_b, low_b, high_b, bpm=150.0)
+    assert added_b > 0
+    cls_b = _find_16th_clusters(arr_b)
+    assert any((cl[0] % 48) == 12 for cl in cls_b), f"Expected Beat-2 audio-peaked cluster, got {cls_b}"
+
+    # 4. 12th-note triplet detection, completion, clean 12-div output, and decoder masking
+    nm_t = 8
+    T_t = nm_t * 48
+    feats_t = np.zeros((T_t, AUDIO_FEAT_DIM), dtype=np.float32)
+    feats_t[:, 144:192] = 0.1
+    for m in range(2, 6):
+        b = m * 48
+        for beat in range(4):
+            bt = b + beat * 12
+            feats_t[bt + 0, 144:192] = 0.9
+            feats_t[bt + 4, 144:192] = 0.9
+            feats_t[bt + 8, 144:192] = 0.9
+    stems_t = _extract_stem_signals(feats_t, T_t)
+    t_mask = detect_triplet_beat_mask(stems_t.mus_flux, T_t, 48)
+    assert np.all(t_mask[2 * 4 : 6 * 4]) and not np.any(t_mask[: 2 * 4])
+
+    arr_t = np.zeros(T_t, dtype=np.int64)
+    arr_t[2 * 48 + 0] = TOK_DON
+    arr_t[2 * 48 + 4] = TOK_DON
+    arr_t[2 * 48 + 3] = TOK_KA  # stray conflicting 16th inside triplet beat
+    _cleanup_and_form_triplets(arr_t, nm_t, stems_t, t_mask, "Hard", allow_mixed_hard=False, ticks_per_meas=48)
+    t_cls = _find_triplet_clusters(arr_t)
+    assert t_cls == [[2 * 48, 2 * 48 + 4, 2 * 48 + 8]], f"Expected clean completed 12th triplet, got {t_cls}"
+    assert len(compress_measure_tokens(arr_t[2 * 48 : 3 * 48])) == 12
+
+    # Smoke check model.generate with triplet_tick_mask parameter
+    m_cfg = ModelConfig(audio_dim=AUDIO_FEAT_DIM, d_model=64, n_heads=2, ff_dim=128, enc_layers=1, dec_layers=1, max_train_len=64)
+    model = TaikoChartTransformer(m_cfg)
+    model.eval()
+    enc = torch.zeros((1, 48, 64))
+    tib = torch.arange(48) % 12
+    trip_t = torch.zeros(48, dtype=torch.bool)
+    trip_t[:24] = True
+    out_tok = model.generate(
+        enc_out=enc,
+        tick_in_beat=tib,
+        course_id=torch.tensor([3]),
+        level=torch.tensor([8]),
+        genre_id=torch.tensor([0]),
+        triplet_tick_mask=trip_t,
+        seed=1,
+    )
+    assert out_tok.shape == (1, 48)
+
+
+
 
 
 

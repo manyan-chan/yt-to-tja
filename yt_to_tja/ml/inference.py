@@ -48,11 +48,13 @@ from yt_to_tja.ml.polish import (
     _clamp_hard_mixed_16th_ratio,
     _color_of,
     _enforce_big_note_clearance_and_budget,
+    _extract_stem_signals,
     _find_16th_clusters,
     _is_hit,
     _polish_ml_course_tokens,
     _reconcile_ml_course_suite,
     _with_color,
+    detect_triplet_beat_mask,
 )
 from yt_to_tja.ml.tja_parser import compress_measure_tokens
 from yt_to_tja.utils import format_tja_offset, sanitize_tja_header_value
@@ -865,11 +867,20 @@ def generate_tja_ml(
     # Cross-process deterministic per-song seed via SHA-256
     seed = compute_deterministic_seed(metadata.title, analysis.bpm, T)
 
-    # Build per-tick Go-Go mask so decoder gives choruses natural energy lift
+    # Build per-tick Go-Go mask and triplet-feel mask so decoder gives choruses energy lift
+    # and respects genuine 12th-note triplet phrasing
     gogo_tick_np = np.zeros(T, dtype=np.bool_)
     for s_m, e_m in gogo_ranges:
         gogo_tick_np[s_m * ticks_per_meas : min(T, (e_m + 1) * ticks_per_meas)] = True
     gogo_tick_t = torch.from_numpy(gogo_tick_np).to(device)
+
+    stems_sig = _extract_stem_signals(audio_feats_np, T)
+    triplet_beat_mask = detect_triplet_beat_mask(stems_sig.mus_flux, T, ticks_per_meas)
+    triplet_tick_np = np.zeros(T, dtype=np.bool_)
+    if len(triplet_beat_mask) > 0:
+        n_cov = min(T, len(triplet_beat_mask) * 12)
+        triplet_tick_np[:n_cov] = np.repeat(triplet_beat_mask, 12)[:n_cov]
+    triplet_tick_t = torch.from_numpy(triplet_tick_np).to(device)
 
     with torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
         gen_tokens = model.generate(
@@ -885,6 +896,7 @@ def generate_tja_ml(
             roll_bias=roll_bias,
             allow_48th_ticks=False,
             gogo_tick_mask=gogo_tick_t,
+            triplet_tick_mask=triplet_tick_t,
             creativity=c_prof.name,
             seed=seed,
         )
@@ -906,6 +918,7 @@ def generate_tja_ml(
             ticks_per_meas=ticks_per_meas,
             bpm=dom_bpm,
             course_level=course_levels_map[diff_name],
+            triplet_beat_mask=triplet_beat_mask,
         )
 
     polished_map = _reconcile_ml_course_suite(

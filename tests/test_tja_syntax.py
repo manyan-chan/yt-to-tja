@@ -1589,6 +1589,13 @@ def test_bpm_octave_disambiguation_promotes_fast_tempo_and_keeps_slow_ballad():
     bpm_slow, _ = _detect_precise_bpm_and_phase(env_96, sr, hop)
     assert 94.0 <= bpm_slow <= 98.0, f"Expected ~96 BPM ballad (not doubled 192), got {bpm_slow}"
 
+    # Case 3: Genuine 94 BPM orchestral track with high off-beat sustain (hr_1x ~ 0.80, hr_2x >= hr_1x -> keep ~94!)
+    bt_94 = np.arange(0.35, dur - 0.5, 60.0 / 94.0)
+    off_94 = bt_94 + 0.5 * (60.0 / 94.0)
+    env_94 = _make_pulse(bt_94, np.ones_like(bt_94)) + _make_pulse(off_94, np.full_like(off_94, 0.55)) + 0.25
+    bpm_orch, _ = _detect_precise_bpm_and_phase(env_94, sr, hop)
+    assert 92.0 <= bpm_orch <= 96.0, f"Expected ~94 BPM orchestral track (not doubled 188), got {bpm_orch}"
+
 
 def test_slow_intro_rejects_polyrhythmic_subharmonic_and_aligns_main_mod4_downbeat():
     """Verify _detect_slow_intro_bpm_change rejects 2:3 aliases on constant-BPM tracks and aligns mod-4 downbeats."""

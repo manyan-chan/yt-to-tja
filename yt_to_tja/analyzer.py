@@ -146,18 +146,22 @@ def _detect_precise_bpm_and_phase(
         if 110.0 <= cand <= 200.0:
             prior = 1.0
         elif 92.0 <= cand < 110.0 or 200.0 < cand <= 220.0:
-            prior = 0.94
+            prior = 0.97
         else:
-            prior = 0.86
+            prior = 0.88
 
         alt_pen = 1.0 if alt >= 0.78 else (0.80 + 0.20 * (alt / 0.78))
         half_ratio = hm / (bm + 1e-9)
-        if cand < 115.0 and half_ratio > 0.68:
-            # Smooth half-time penalty: at a half-time alias, half-beats carry real beats (hm/bm ~ 0.78..0.98)
-            excess = min(1.0, (half_ratio - 0.68) / 0.24)
-            half_pen = 1.0 - 0.16 * excess
-        else:
-            half_pen = 1.0
+        half_pen = 1.0
+        if cand < 115.0 and half_ratio > 0.72 and cand * 2.0 <= 225.0:
+            # Only penalize a low-BPM candidate as a half-time alias if 2x actually sharpens beat-vs-offbeat contrast
+            _, _, bm_2c, hm_2c, alt_2c = _vectorized_bpm_phase_score(
+                env_smooth, frame_times, total_dur, cand * 2.0, num_phases=64
+            )
+            hr_2c = hm_2c / (bm_2c + 1e-9)
+            if bm_2c >= 0.80 * bm and alt_2c >= 0.72 and hr_2c <= half_ratio - 0.12:
+                excess = min(1.0, (half_ratio - 0.72) / 0.20)
+                half_pen = 1.0 - 0.16 * excess
 
         adj = sc * prior * alt_pen * half_pen
         scored.append((adj, sc, cand, phi))
@@ -813,13 +817,16 @@ def _detect_live_rubato_beat_grid(
         return block_abs_meds, abs_errs
 
     block_meds, old_abs_errs = _wrapped_errs(old_beats)
-    if len(block_meds) < 10 or len(old_abs_errs) < 24:
+    min_rubato_blocks = 6 if base_bpm < 120.0 else 10
+    if len(block_meds) < min_rubato_blocks or len(old_abs_errs) < 24:
         return None
 
     old_med_err = float(np.median(old_abs_errs))
     p75_err = float(np.percentile(old_abs_errs, 75))
-    frac_bad = float(sum(1 for x in block_meds if x >= 0.14 * beat_dur)) / float(len(block_meds))
-    if not (old_med_err >= 0.14 * beat_dur and p75_err >= 0.25 * beat_dur and frac_bad >= 0.45):
+    med_thresh = min(0.060, 0.14 * beat_dur)
+    p75_thresh = min(0.125, 0.25 * beat_dur)
+    frac_bad = float(sum(1 for x in block_meds if x >= med_thresh)) / float(len(block_meds))
+    if not (old_med_err >= med_thresh and p75_err >= p75_thresh and frac_bad >= 0.45):
         return None
 
     # Choose first active tracked beat >= 0.25s and refine to Beat-1 downbeat within [k_act .. k_act + 3]

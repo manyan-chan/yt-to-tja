@@ -778,6 +778,7 @@ class TaikoChartTransformer(nn.Module):
         allow_48th_ticks: bool = False,
         ergonomic_constraints: bool = True,
         gogo_tick_mask: Optional[torch.Tensor] = None,
+        triplet_tick_mask: Optional[torch.Tensor] = None,
         creativity: str = "Balanced",
         seed: Optional[int] = 42,
     ) -> torch.Tensor:
@@ -818,6 +819,7 @@ class TaikoChartTransformer(nn.Module):
         alt_chain = [0] * B
         same_color_chain = [0] * B
         run16_len = [0] * B
+        run12_len = [0] * B
         run8_len = [0] * B
         no_breath_hits = [0] * B
 
@@ -832,6 +834,7 @@ class TaikoChartTransformer(nn.Module):
         cid_cpu = course_id.detach().cpu().tolist()
         lvl_cpu = level.detach().cpu().tolist()
         gogo_cpu = gogo_tick_mask.detach().cpu().tolist() if gogo_tick_mask is not None else None
+        triplet_cpu = triplet_tick_mask.detach().cpu().tolist() if triplet_tick_mask is not None else None
 
         # Course-indexed Taiko ergonomics: (Easy, Normal, Hard, Oni, Edit)
         alt_caps = (5, 5, 4, 7, 9)
@@ -991,8 +994,10 @@ class TaikoChartTransformer(nn.Module):
                         logits[b, TOK_ROLL_CONT] = neg_inf
                     elif roll_len[b] < 12:  # At least 1 quarter-beat minimum roll length
                         logits[b, TOK_ROLL_END] = neg_inf
-                    elif ergonomic_constraints and (tib % 3 != 0):
-                        # Snap roll endings cleanly to 16th-note boundaries (no tick-47 barline glitches)
+                    elif ergonomic_constraints and not (
+                        (tib % 3 == 0) or (triplet_cpu is not None and triplet_cpu[t] and (tib % 4 == 0))
+                    ):
+                        # Snap roll endings cleanly to 16th-note (or 12th-triplet) boundaries
                         logits[b, TOK_ROLL_END] = neg_inf
                 else:
                     # Outside a roll: TOK_ROLL_END (8) and TOK_ROLL_CONT (9) are illegal
@@ -1040,8 +1045,32 @@ class TaikoChartTransformer(nn.Module):
                                 logits[b, same_toks[0]] -= 1.2
                                 logits[b, same_toks[1]] -= 1.2
 
-                        # 2. Hard 16th-note <=3-note cluster discipline + mixed-color combos (112/221/121) on Lv7+ / Go-Go / turnarounds
+                        # 1c. Triplet-feel guidance (clean 12th triplets {0, 4, 8} on triplet beats; suppress stray {4, 8} elsewhere)
+                        is_triplet_beat = bool(triplet_cpu is not None and triplet_cpu[t])
+                        if triplet_cpu is not None:
+                            if is_triplet_beat:
+                                if tib in (3, 9) and run16_len[b] <= 1 and gap != 3:
+                                    logits[b, TOK_DON : TOK_BIG_KA + 1] -= 1.1
+                                elif tib in (4, 8) and cid >= 2:
+                                    logits[b, TOK_DON] += 0.35
+                                    logits[b, TOK_KA] += 0.35
+                            elif tib in (4, 8) and gap != 4:
+                                logits[b, TOK_DON : TOK_BIG_KA + 1] -= 0.90
+
+                        # 2. Hard 16th-note (and 12th-triplet) <=3-note cluster discipline + mixed-color combos (112/221/121) on Lv7+ / Go-Go / turnarounds
                         if cid == 2:
+                            if gap == 4 and (tib in (0, 4, 8)):
+                                if run12_len[b] >= 3:
+                                    logits[b, TOK_DON : TOK_BIG_KA + 1] = neg_inf
+                                elif last_color[b] != -1:
+                                    lvl_h = int(lvl_cpu[b])
+                                    opp_toks = (TOK_KA, TOK_BIG_KA) if last_color[b] == 0 else (TOK_DON, TOK_BIG_DON)
+                                    allow_mixed_h = lvl_h >= c_prof.hard_mixed_min_level
+                                    if not allow_mixed_h:
+                                        logits[b, opp_toks[0]] = neg_inf
+                                        logits[b, opp_toks[1]] = neg_inf
+                                    else:
+                                        logits[b, opp_toks[1]] = neg_inf
                             if gap == 3:
                                 if run16_len[b] >= 3:
                                     logits[b, TOK_DON : TOK_BIG_KA + 1] = neg_inf
@@ -1202,6 +1231,7 @@ class TaikoChartTransformer(nn.Module):
                         alt_chain[b] = 0
                         same_color_chain[b] = 0
                         run16_len[b] = 0
+                        run12_len[b] = 0
                         run8_len[b] = 0
                         no_breath_hits[b] = 0
                     else:
@@ -1220,6 +1250,7 @@ class TaikoChartTransformer(nn.Module):
                         alt_chain[b] = 0
                         same_color_chain[b] = 0
                         run16_len[b] = 0
+                        run12_len[b] = 0
                         run8_len[b] = 0
                         no_breath_hits[b] = 0
                     elif tk in (TOK_DON, TOK_KA, TOK_BIG_DON, TOK_BIG_KA):
@@ -1237,6 +1268,10 @@ class TaikoChartTransformer(nn.Module):
                             run16_len[b] += 1
                         else:
                             run16_len[b] = 1
+                        if gap == 4 and (tib in (0, 4, 8)):
+                            run12_len[b] += 1
+                        else:
+                            run12_len[b] = 1
                         if gap == 6:
                             run8_len[b] += 1
                         else:
