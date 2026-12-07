@@ -92,7 +92,7 @@ def validate_tja(tja_content: str) -> List[str]:
                 if len(balloon_entries) != course_balloon_notes:
                     errors.append(
                         f"Line {line_no}: Course '{current_course}' BALLOON header lists {len(balloon_entries)} "
-                        f"count(s) but chart contains {course_balloon_notes} balloon note(s) ('7')."
+                        f"count(s) but chart contains {course_balloon_notes} balloon/kusudama note(s) ('7'/'9')."
                     )
                 in_chart = False
                 in_roll = False

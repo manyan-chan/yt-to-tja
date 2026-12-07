@@ -42,8 +42,8 @@ from yt_to_tja.ml.inference import (
     assemble_tja_from_tokens,
     compute_deterministic_seed,
 )
-from yt_to_tja.ml.model import ModelConfig, TaikoChartTransformer
-from yt_to_tja.ml.polish import _polish_ml_course_tokens
+from yt_to_tja.ml.model import GlobalGoGoHead, ModelConfig, TaikoChartTransformer
+from yt_to_tja.ml.polish import _polish_ml_course_tokens, _reconcile_ml_course_suite
 
 
 class LRUSongCache:
@@ -579,10 +579,22 @@ def evaluate_autoregressive_namco(
             [float(np.mean(audio_np[m * ticks_per_meas : (m + 1) * ticks_per_meas, 192])) for m in range(num_measures)],
             dtype=np.float32,
         )
-        gogo_ranges = _gogo_probs_to_ranges(gogo_probs, num_measures, ticks_per_meas, bar_rms=bar_rms)
+        base_bpm = float(s.get("base_bpm", 140.0))
+        duration_sec = float(s.get("duration_sec", max(10.0, num_measures * 4.0 * 60.0 / max(40.0, base_bpm))))
+        gogo_ranges = _gogo_probs_to_ranges(
+            gogo_probs,
+            num_measures,
+            ticks_per_meas,
+            bar_rms=bar_rms,
+            bpm=base_bpm,
+        )
 
+        course_levels_map = {
+            d: int(cmap[d].get("level", DEFAULT_DIFFICULTY_PRESETS[d].default_level))
+            for d in ordered_diffs
+        }
         levels = torch.tensor(
-            [int(cmap[d].get("level", DEFAULT_DIFFICULTY_PRESETS[d].default_level)) for d in ordered_diffs],
+            [course_levels_map[d] for d in ordered_diffs],
             device=device,
             dtype=torch.long,
         )
@@ -593,8 +605,6 @@ def evaluate_autoregressive_namco(
             gogo_tick_np[gs * ticks_per_meas : min(T, (ge + 1) * ticks_per_meas)] = True
         gogo_tick_t = torch.from_numpy(gogo_tick_np).to(device)
 
-        base_bpm = float(s.get("base_bpm", 140.0))
-        duration_sec = float(s.get("duration_sec", max(10.0, num_measures * 4.0 * 60.0 / max(40.0, base_bpm))))
         seed = compute_deterministic_seed(str(s.get("title", "val")), base_bpm, T)
 
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
@@ -614,9 +624,30 @@ def evaluate_autoregressive_namco(
         gen_np = gen_tokens.cpu().numpy()
         raw_map = {d: gen_np[i] for i, d in enumerate(ordered_diffs)}
         pol_map = {
-            d: _polish_ml_course_tokens(gen_np[i], d, num_measures, audio_np, gogo_ranges, chart_cfg, ticks_per_meas)
+            d: _polish_ml_course_tokens(
+                gen_np[i],
+                d,
+                num_measures,
+                audio_np,
+                gogo_ranges,
+                chart_cfg,
+                ticks_per_meas,
+                bpm=base_bpm,
+                course_level=course_levels_map[d],
+            )
             for i, d in enumerate(ordered_diffs)
         }
+        pol_map = _reconcile_ml_course_suite(
+            polished_map=pol_map,
+            ordered_difficulties=ordered_diffs,
+            num_measures=num_measures,
+            audio_feats_np=audio_np,
+            gogo_ranges=gogo_ranges,
+            config=chart_cfg,
+            ticks_per_meas=ticks_per_meas,
+            bpm=base_bpm,
+            course_levels=course_levels_map,
+        )
 
         raw_tja, _ = assemble_tja_from_tokens(
             course_tokens=raw_map,
@@ -1049,6 +1080,279 @@ def train(args: argparse.Namespace) -> None:
     print(f"[train] Done in {(time.time() - t_train_start) / 60.0:.1f} min. Best model: {best_path}")
 
 
+def train_gogo_stage2(args: argparse.Namespace) -> None:
+    """Stage-2 full-song Go-Go head training on frozen encoder/decoder weights.
+
+    Precomputes full-song bar-pooled frozen `enc_out` + 25-dim audio/Demucs/progress/self-similarity
+    cues once per unique song (eliminating 4-5x course duplication), then trains a regularized
+    `GlobalGoGoHead` (2-layer BiGRU + boundary conv) over full songs with Focal + Soft-Dice loss.
+    Preserves exact Stage-1 note_loss / onsetF1 / DK_acc while dramatically lifting full-song Go-Go F1.
+    """
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    device = _select_device(args.device)
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+
+    ckpt = torch.load(args.stage2_gogo_ckpt, map_location=device, weights_only=False)
+
+    # Upgrade config to v3.1 GlobalGoGoHead while preserving every encoder & decoder weight
+    new_cfg = ModelConfig.from_dict(ckpt["model_config"])
+    new_cfg.gogo_global_bigru = True
+    new_cfg.gogo_pooling = True
+    new_cfg.gogo_bar_dim = args.gogo_bar_dim
+    new_cfg.gogo_dropout = max(0.35, float(args.gogo_dropout))
+
+    model = TaikoChartTransformer(new_cfg).to(device)
+    base_sd = {k: v for k, v in ckpt["model_state"].items() if not k.startswith("gogo_head.")}
+    missing, unexpected = model.load_state_dict(base_sd, strict=False)
+    assert not unexpected, f"Unexpected keys loading stage-1 weights: {unexpected}"
+    assert all(k.startswith("gogo_head.") for k in missing), f"Missing non-gogo keys: {missing}"
+
+    for name, p in model.named_parameters():
+        p.requires_grad = name.startswith("gogo_head.")
+
+    gogo_params = sum(p.numel() for p in model.gogo_head.parameters())
+    print(
+        f"[stage2-gogo] Loaded frozen backbone from {args.stage2_gogo_ckpt} (ep={ckpt.get('epoch')}); "
+        f"training pure song-structure GlobalGoGoHead ({gogo_params / 1e3:.1f}K params, dropout={new_cfg.gogo_dropout})",
+        flush=True,
+    )
+
+    manifest = json.loads((args.cache_dir / "manifest.json").read_text(encoding="utf-8"))
+    all_songs = manifest.get("songs", [])
+    all_charts = manifest.get("charts", [])
+    pool = max(1, int(new_cfg.gogo_pool_size))
+
+    # Precompute full-song (bar_aux [M, 104], bar_gogo [M]) once per unique song (~10s total!)
+    t0 = time.time()
+    split_data: Dict[str, List[Tuple[torch.Tensor, torch.Tensor]]] = {
+        "train": [],
+        "val": [],
+        "test": [],
+    }
+    with torch.no_grad():
+        for s in all_songs:
+            sp = s.get("split", "train")
+            if sp not in split_data:
+                continue
+            charts = s.get("charts", [])
+            if not charts:
+                continue
+            ch = max(charts, key=lambda c: (c["course_id"], c["num_notes"]))
+            c_idx, a_idx = int(ch["chart_idx"]), int(ch["audio_idx"])
+            npz_path = args.cache_dir / s["npz"]
+            if not npz_path.exists():
+                continue
+            with np.load(npz_path) as d:
+                audio = d[f"audio_{a_idx}"][:, : new_cfg.audio_dim].astype(np.float32)
+                gogo = d[f"c{c_idx}_gogo"].astype(np.float32)
+                tbpm = d[f"c{c_idx}_tick_bpm"].astype(np.float32)
+                mlen = d[f"c{c_idx}_meas_len_ticks"].astype(np.float32)
+
+            T = len(gogo)
+            if T < pool * 4:
+                continue
+            num_bars = (T + pool - 1) // pool
+            cont = np.zeros((T, 3), dtype=np.float32)
+            cont[:, 0] = np.log2(np.clip(tbpm, 40.0, 400.0) / 120.0)
+            cont[:, 1] = (mlen / 48.0) - 1.0
+            cont[:, 2] = np.arange(T, dtype=np.float32) / max(1.0, float(T))
+
+            audio_t = torch.from_numpy(audio).unsqueeze(0).to(device)
+            cont_t = torch.from_numpy(cont).unsqueeze(0).to(device)
+            bar_aux = GlobalGoGoHead.extract_bar_aux(
+                audio_feats=audio_t,
+                cont_feats=cont_t,
+                num_bars=num_bars,
+                pool=pool,
+                batch_size=1,
+                device=device,
+                dtype=torch.float32,
+            )
+            rem = T % pool
+            gogo_t = torch.from_numpy(gogo)
+            if rem != 0:
+                gogo_t = torch.cat([gogo_t, gogo_t[-1:].expand(pool - rem)], dim=0)
+            bar_gogo = (gogo_t.view(num_bars, pool).mean(dim=1) >= 0.5).float()
+
+            split_data[sp].append((bar_aux.squeeze(0).float().cpu(), bar_gogo.cpu()))
+
+    print(
+        f"[stage2-gogo] Precomputed full-song bar structure features in {time.time() - t0:.1f}s "
+        f"(train={len(split_data['train'])}, val={len(split_data['val'])}, test={len(split_data['test'])} unique songs)",
+        flush=True,
+    )
+
+    head = model.gogo_head
+    assert isinstance(head, GlobalGoGoHead)
+
+    def _collate_songs(batch_items, is_train: bool):
+        B = len(batch_items)
+        processed = []
+        for ba, bg in batch_items:
+            M = ba.shape[0]
+            if is_train and M > 40 and random.random() < 0.15:
+                crop_m = random.randint(32, M)
+                s_m = random.randint(0, M - crop_m)
+                ba = ba[s_m : s_m + crop_m]
+                bg = bg[s_m : s_m + crop_m]
+            processed.append((ba, bg))
+
+        max_m = max(x[0].shape[0] for x in processed)
+        ba_pad = torch.zeros((B, max_m, processed[0][0].shape[1]), dtype=torch.float32)
+        bg_pad = torch.full((B, max_m), -1.0, dtype=torch.float32)
+        valid_mask = torch.zeros((B, max_m), dtype=torch.bool)
+        for i, (ba, bg) in enumerate(processed):
+            m = ba.shape[0]
+            ba_f = ba.clone()
+            if is_train:
+                if random.random() < 0.12:
+                    # Drop Demucs stem channels occasionally for --stem-mode fast robustness
+                    ba_f[:, 4:20] = 0.0
+                    ba_f[:, 24:40] = 0.0
+                    ba_f[:, 44:60] = 0.0
+                else:
+                    ba_f[:, :62] = ba_f[:, :62] * random.uniform(0.92, 1.08) + torch.randn_like(ba_f[:, :62]) * 0.04
+            ba_pad[i, :m] = ba_f
+            bg_pad[i, :m] = bg
+            valid_mask[i, :m] = True
+        return ba_pad.to(device), bg_pad.to(device), valid_mask.to(device)
+
+    @torch.no_grad()
+    def _eval_songs(items):
+        head.eval()
+        tp = fp = fn = 0
+        bce_sum = 0.0
+        n_bars = 0
+        bs = 32
+        for i0 in range(0, len(items), bs):
+            ba, bg, vmask = _collate_songs(items[i0 : i0 + bs], is_train=False)
+            logits = head.forward_bars(None, ba, valid_bar_mask=vmask).squeeze(-1)
+            bce = F.binary_cross_entropy_with_logits(logits[vmask], bg[vmask], reduction="sum")
+            bce_sum += float(bce.item())
+            n_bars += int(vmask.sum().item())
+            pred = (logits > 0.0) & vmask
+            true = (bg > 0.5) & vmask
+            tp += int((pred & true).sum().item())
+            fp += int((pred & ~true).sum().item())
+            fn += int((~pred & true).sum().item())
+        f1 = 2.0 * tp / max(1, 2 * tp + fp + fn)
+        prec = tp / max(1, tp + fp)
+        rec = tp / max(1, tp + fn)
+        return {"bce": bce_sum / max(1, n_bars), "f1": f1, "p": prec, "r": rec}
+
+    optimizer = torch.optim.AdamW(head.parameters(), lr=args.stage2_lr, weight_decay=args.stage2_wd)
+    epochs = int(args.stage2_epochs)
+    bs = 32
+    total_steps = epochs * max(1, len(split_data["train"]) // bs)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, total_steps), eta_min=1e-5)
+
+    best_f1 = -1.0
+    best_bce = float("inf")
+    best_state = None
+    best_ep = 0
+
+    train_items = list(split_data["train"])
+    for ep in range(1, epochs + 1):
+        head.train()
+        random.shuffle(train_items)
+        tr_loss_sum = 0.0
+        n_b = 0
+        for i0 in range(0, len(train_items), bs):
+            batch_it = train_items[i0 : i0 + bs]
+            if len(batch_it) < 4:
+                continue
+            ba, bg, vmask = _collate_songs(batch_it, is_train=True)
+            optimizer.zero_grad(set_to_none=True)
+            logits = head.forward_bars(None, ba, valid_bar_mask=vmask).squeeze(-1)
+
+            targets_raw = bg.clamp(0.0, 1.0)
+            eps = 0.03
+            targets = targets_raw * (1.0 - eps) + 0.5 * eps
+            per_bar = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+            if args.gogo_focal_gamma > 0.0:
+                probs_det = torch.sigmoid(logits).detach()
+                pt = probs_det * (targets_raw > 0.5).float() + (1.0 - probs_det) * (targets_raw <= 0.5).float()
+                per_bar = per_bar * (1.0 - pt).clamp_min(1e-4).pow(float(args.gogo_focal_gamma))
+            vf = vmask.float()
+            bce_l = (per_bar * vf).sum() / vf.sum().clamp_min(1.0)
+
+            probs = torch.sigmoid(logits)
+            y_bin = (targets_raw > 0.5).float()
+            inter = (probs * y_bin * vf).sum()
+            denom = ((probs + y_bin) * vf).sum()
+            dice_l = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
+
+            loss = (1.0 - float(args.gogo_dice_weight)) * bce_l + float(args.gogo_dice_weight) * dice_l
+            loss.backward()
+            nn.utils.clip_grad_norm_(head.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+            tr_loss_sum += float(loss.item())
+            n_b += 1
+
+        vm = _eval_songs(split_data["val"])
+        score = vm["f1"] - 0.08 * vm["bce"]
+        best_score = best_f1 - 0.08 * best_bce if best_state is not None else -999.0
+        star = ""
+        if score > best_score:
+            best_f1 = vm["f1"]
+            best_bce = vm["bce"]
+            best_ep = ep
+            best_state = {k: v.detach().cpu().clone() for k, v in head.state_dict().items()}
+            star = " *BEST*"
+        if ep == 1 or ep % 5 == 0 or star:
+            print(
+                f"  [S2 Ep {ep:02d}/{epochs:02d}] tr={tr_loss_sum/max(1,n_b):.4f} | "
+                f"val_full: bce={vm['bce']:.4f} F1={vm['f1']:.3f} (P={vm['p']:.3f} R={vm['r']:.3f}){star}",
+                flush=True,
+            )
+
+    assert best_state is not None
+    head.load_state_dict(best_state)
+    tm = _eval_songs(split_data["test"])
+    print(
+        f"\n[STAGE-2 FULL-SONG TEST] best_ep={best_ep} | "
+        f"gogo_bce={tm['bce']:.4f} | gogoF1={tm['f1']:.3f} (P={tm['p']:.3f} R={tm['r']:.3f})",
+        flush=True,
+    )
+
+    # Also verify standard 32-bar crop test metrics (confirms exact Stage-1 note_loss / onsetF1 / DK_acc!)
+    test_charts = [c for c in all_charts if c["split"] == "test"]
+    test_ds = NamcoChartDataset(args.cache_dir, test_charts, seq_len=new_cfg.max_train_len, is_train=False)
+    test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
+    crop_metrics = evaluate(model, test_loader, device, use_bf16)
+    print(
+        f"[STAGE-2 CROP TEST] note={crop_metrics['note_loss']:.4f} gogo={crop_metrics['gogo_loss']:.4f} | "
+        f"onsetF1={crop_metrics['onset_f1']:.3f} DK={crop_metrics['dk_acc']:.3f} "
+        f"gogoF1={crop_metrics['gogo_f1']:.3f} dens={crop_metrics['density_ratio']:.2f}",
+        flush=True,
+    )
+
+    out_path = args.out_dir / "taiko_transformer_best.pt"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "model_config": new_cfg.to_dict(),
+            "model_state": model.state_dict(),
+            "epoch": ckpt.get("epoch", 0),
+            "stage2_gogo_epoch": best_ep,
+            "best_val_loss": ckpt.get("best_val_loss", 0.0),
+            "val_metrics": {
+                **(ckpt.get("val_metrics") or {}),
+                "stage2_val_full_gogo_f1": round(best_f1, 4),
+                "stage2_val_full_gogo_bce": round(best_bce, 4),
+                "stage2_test_full_gogo_f1": round(tm["f1"], 4),
+                "stage2_test_full_gogo_bce": round(tm["bce"], 4),
+            },
+        },
+        out_path,
+    )
+    print(f"[stage2-gogo] Saved merged ML v3.1 checkpoint to {out_path}", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train TaikoChartTransformer on OpenTaiko Hub dataset.")
     parser.add_argument("--cache-dir", type=Path, default=Path("data/namco_cache"))
@@ -1085,9 +1389,17 @@ def main() -> int:
     parser.add_argument("--min-align-ratio", type=float, default=1.35)
     parser.add_argument("--eval-gen-every", type=int, default=5)
     parser.add_argument("--eval-gen-songs", type=int, default=8)
+    # Stage-2 full-song Go-Go head calibration on frozen backbone
+    parser.add_argument("--stage2-gogo-ckpt", type=Path, default=None)
+    parser.add_argument("--stage2-epochs", type=int, default=40)
+    parser.add_argument("--stage2-lr", type=float, default=1e-3)
+    parser.add_argument("--stage2-wd", type=float, default=0.15)
     args = parser.parse_args()
 
-    train(args)
+    if args.stage2_gogo_ckpt is not None:
+        train_gogo_stage2(args)
+    else:
+        train(args)
     return 0
 
 

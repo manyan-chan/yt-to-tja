@@ -70,7 +70,7 @@ python -m yt_to_tja.evaluator path/to/chart.tja
 Model checkpoints (`models/*.pt`) and precomputed feature caches (`data/`) are gitignored due to file size. To use `--style "ML Transformer"`, train a local checkpoint from an OpenTaiko Hub `Songs/` library:
 
 ### 1. Build the Beat-Aligned Feature Cache
-Extracts 196-dim multi-scale log-Mel + onset-flux + band-energy features aligned to a 48-tick/measure grid (excluding misaligned outlier songs via `--max-align-lag-ms` / `--min-align-ratio`):
+Extracts 212-dim features (196-dim multi-scale log-Mel + onset-flux + band-energy + 16-dim Demucs 4-stem channels, backward-compatible with v1/v2 196-dim checkpoints) aligned to a 48-tick/measure grid (excluding misaligned outlier songs via `--max-align-lag-ms` / `--min-align-ratio`):
 ```bash
 python -m yt_to_tja.ml.build_dataset --songs-dir "/path/to/OpenTaiko Hub/Songs" --out-dir data/namco_cache --workers 16
 ```

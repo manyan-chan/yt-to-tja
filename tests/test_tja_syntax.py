@@ -2079,6 +2079,44 @@ def test_preview_html_chunks_long_200bar_svg_and_guards_malformed_measure():
     assert "taiko-active-bar" in rendered
 
 
+def test_ultra_short_high_bpm_balloon_stays_within_hps_ceiling():
+    """Very short high-BPM balloons must clamp down to 1 hit so HPS never violates evaluator ceilings."""
+    from yt_to_tja.config import DEFAULT_DIFFICULTY_PRESETS
+    from yt_to_tja.rhythm import _compute_balloon_hits
+
+    for course, dur_sec, ceiling in (
+        ("Easy", 0.25, 6.5),
+        ("Easy", 0.30, 6.5),
+        ("Normal", 0.20, 8.5),
+        ("Hard", 0.15, 11.5),
+    ):
+        hits = _compute_balloon_hits(dur_sec, DEFAULT_DIFFICULTY_PRESETS[course])
+        assert hits == 1, f"Expected 1 hit for {course} {dur_sec}s balloon, got {hits}"
+        assert hits / dur_sec <= ceiling
+
+
+def test_validator_balloon_mismatch_mentions_kusudama():
+    """Validator BALLOON mismatch error must clarify that both '7' and '9' count toward BALLOON:."""
+    tja = "\n".join(
+        [
+            "TITLE:Kusudama Check",
+            "BPM:140.00",
+            "WAVE:audio.ogg",
+            "OFFSET:0.000",
+            "COURSE:Easy",
+            "LEVEL:3",
+            "BALLOON:",
+            "#START",
+            "9000000080000000,",
+            "#END",
+        ]
+    )
+    errs = validate_tja(tja)
+    assert errs, "Expected BALLOON count mismatch error for kusudama '9'"
+    assert any("kusudama" in e.lower() and "'7'/'9'" in e for e in errs), f"Unexpected errors: {errs}"
+
+
+
 
 
 

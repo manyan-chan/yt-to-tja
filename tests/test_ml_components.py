@@ -2350,6 +2350,33 @@ def test_v3_demucs_stem_features_and_legacy_checkpoint_compat(tmp_path: Path):
     assert model_v3.audio_proj.weight.grad is not None
     assert model_v3.gogo_head.conv7.weight.grad is not None
 
+    # v3.1 GlobalGoGoHead (pure 104-dim song-structure Bar RoPE Transformer) + encode_audio_long
+    cfg_v31 = ModelConfig(
+        audio_dim=AUDIO_FEAT_DIM,
+        d_model=64,
+        n_heads=4,
+        enc_layers=1,
+        dec_layers=1,
+        ff_dim=128,
+        dropout=0.1,
+        max_train_len=192,
+        gogo_pooling=True,
+        gogo_global_bigru=True,
+        gogo_bar_dim=128,
+    )
+    model_v31 = TaikoChartTransformer(cfg_v31).eval()
+    T_long = 14 * 48  # 14 bars (> max_train_len=192 and >= 12 bars to exercise far-bar self-similarity)
+    audio_long = torch.randn(1, T_long, AUDIO_FEAT_DIM)
+    tib_l = torch.arange(T_long).unsqueeze(0) % 12
+    bim_l = (torch.arange(T_long).unsqueeze(0) // 12) % 4
+    mm4_l = (torch.arange(T_long).unsqueeze(0) // 48) % 4
+    cont_l = torch.zeros(1, T_long, 3)
+    cont_l[0, :, 2] = torch.linspace(0.0, 1.0, T_long)
+    enc_l, gogo_l = model_v31.encode_audio_long(audio_long, tib_l, bim_l, mm4_l, cont_l, win_len=192)
+    assert enc_l.shape == (1, T_long, 64)
+    assert gogo_l.shape == (1, T_long)
+    assert torch.all(torch.isfinite(gogo_l))
+
     # Backward compatibility: legacy 196-dim v2 checkpoint must still run through generate_tja_ml cleanly
     cfg_v2 = ModelConfig(
         audio_dim=BASE_AUDIO_FEAT_DIM,
@@ -2389,6 +2416,168 @@ def test_v3_demucs_stem_features_and_legacy_checkpoint_compat(tmp_path: Path):
         model_path=ckpt_v2,
     )
     assert validate_tja(tja_text) == []
+
+
+def test_gogo_probs_to_ranges_partial_final_chorus_extension_under_cap():
+    """Extending final chorus in 4-bar chunks must keep partial extensions that fit <= 52% cap."""
+    nm = 80  # int(0.52 * 80) == 41 max Go-Go bars
+    probs = np.zeros(nm * 48, dtype=np.float32)
+    probs[8 * 48 : 24 * 48] = 0.95   # 16-bar Chorus 1
+    probs[32 * 48 : 44 * 48] = 0.95  # 12-bar Chorus 2 (other_bars = 28)
+    probs[56 * 48 : 64 * 48] = 0.95  # 8-bar start of Final Chorus (total = 36)
+
+    # Energy stays at chorus level for +8 bars (bars 64..71), where +8 would reach 44 > 41
+    # while +4 reaches 40 <= 41. Must stop at +4 (56..67) instead of discarding everything.
+    bar_rms = np.full(nm, 0.55, dtype=np.float32)
+    bar_rms[8:24] = 0.95
+    bar_rms[32:44] = 0.95
+    bar_rms[56:72] = 0.94
+
+    ranges = _gogo_probs_to_ranges(probs, nm, bar_rms=bar_rms)
+    assert ranges == [(8, 23), (32, 43), (56, 67)]
+    total_bars = sum(e - s + 1 for s, e in ranges)
+    assert total_bars == 40 <= int(0.52 * nm)
+
+
+def test_ml_output_headers_don_ka_format_and_synced_gogo_ranges(tmp_path: Path, monkeypatch):
+    """ML output must emit SONGVOL/SEVOL, match procedural don_ka_ratio format, and sync analysis.gogo_ranges."""
+    from yt_to_tja.ml import inference as inf_mod
+
+    cfg = ModelConfig(d_model=64, n_heads=4, enc_layers=1, dec_layers=1, ff_dim=128, dropout=0.0, max_train_len=96)
+    model = TaikoChartTransformer(cfg)
+    ckpt_path = tmp_path / "tiny_sync.pt"
+    torch.save({"model_config": cfg.to_dict(), "model_state": model.state_dict()}, ckpt_path)
+
+    sr = 22050
+    nm = 16
+    dur = 16.0  # 240 BPM -> 1.0s per 4/4 measure
+    t = np.linspace(0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+    wav = 0.3 * np.sin(2.0 * np.pi * 440.0 * t)
+    audio_path = tmp_path / "audio.wav"
+    sf.write(str(audio_path), wav, sr)
+
+    # Seed stale procedural Go-Go ranges (1 span) while ML fusion emits 2 spans
+    analysis = AnalysisResult(
+        bpm=240.0,
+        first_beat_sec=0.0,
+        offset_sec=0.0,
+        demo_start_sec=0.0,
+        duration_sec=dur,
+        sample_rate=sr,
+        num_measures=nm,
+        subdivisions_per_measure=16,
+        steps=[],
+        gogo_ranges=[(0, 3)],
+    )
+    monkeypatch.setattr(inf_mod, "_gogo_probs_to_ranges", lambda *a, **kw: [(4, 7), (12, 15)])
+    monkeypatch.setattr(inf_mod, "_fuse_gogo_ranges", lambda *a, **kw: [(4, 7), (12, 15)])
+
+    meta = SongMetadata(title="ML Parity Test", artist="Unit Test", duration_sec=dur)
+    chart_cfg = ChartConfig(difficulties=["Easy", "Oni"], stem_mode="fast", enable_gogo_time=True)
+
+    tja_text, stats = generate_tja_ml(
+        audio_path=audio_path,
+        metadata=meta,
+        analysis=analysis,
+        config=chart_cfg,
+        model_path=ckpt_path,
+    )
+    assert validate_tja(tja_text) == []
+    assert "SONGVOL:100" in tja_text
+    assert "SEVOL:100" in tja_text
+    for st in stats:
+        if st.total_notes > 0:
+            assert "Don /" in st.don_ka_ratio and st.don_ka_ratio.endswith("% Ka")
+
+    # Verify analysis.gogo_ranges was synced to the fused ML spans and matches emitted #GOGOSTART blocks
+    assert analysis.gogo_ranges == [(4, 7), (12, 15)]
+    oni_block = tja_text.split("COURSE:Oni", 1)[1].split("#END", 1)[0]
+    assert oni_block.count("#GOGOSTART") == len(analysis.gogo_ranges) == 2
+
+
+def test_train_eval_autoregressive_passes_bpm_level_and_reconciles(tmp_path: Path, monkeypatch):
+    """evaluate_autoregressive_namco must pass bpm, course_level, and run _reconcile_ml_course_suite."""
+    from yt_to_tja.ml import train as train_mod
+
+    nm = 32
+    T = nm * 48
+    npz_name = "song_0001.npz"
+    audio = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float16)
+    tib = (np.arange(T, dtype=np.int16) % 12)
+    bim = ((np.arange(T, dtype=np.int16) // 12) % 4)
+    mm4 = ((np.arange(T, dtype=np.int16) // 48) % 4)
+    tbpm = np.full(T, 190.0, dtype=np.float32)
+    mlen = np.full(T, 48.0, dtype=np.float32)
+    np.savez(
+        tmp_path / npz_name,
+        audio_0=audio,
+        c0_tick_in_beat=tib,
+        c0_beat_in_meas=bim,
+        c0_meas_mod4=mm4,
+        c0_tick_bpm=tbpm,
+        c0_meas_len_ticks=mlen,
+    )
+
+    song_entry = {
+        "title": "ValParity",
+        "genre": "Vocaloid",
+        "genre_id": 2,
+        "base_bpm": 190.0,
+        "duration_sec": 40.4,
+        "npz": npz_name,
+        "charts": [
+            {"course": "Easy", "level": 3, "chart_idx": 0, "audio_idx": 0, "num_measures": nm, "num_ticks": T},
+            {"course": "Normal", "level": 5, "chart_idx": 0, "audio_idx": 0, "num_measures": nm, "num_ticks": T},
+            {"course": "Hard", "level": 7, "chart_idx": 0, "audio_idx": 0, "num_measures": nm, "num_ticks": T},
+            {"course": "Oni", "level": 9, "chart_idx": 0, "audio_idx": 0, "num_measures": nm, "num_ticks": T},
+        ],
+    }
+
+    gogo_calls = []
+    polish_calls = []
+    reconcile_calls = []
+
+    orig_gogo = train_mod._gogo_probs_to_ranges
+    orig_polish = train_mod._polish_ml_course_tokens
+    orig_reconcile = train_mod._reconcile_ml_course_suite
+
+    def spy_gogo(*args, **kwargs):
+        gogo_calls.append(kwargs.get("bpm"))
+        return orig_gogo(*args, **kwargs)
+
+    def spy_polish(*args, **kwargs):
+        polish_calls.append((args[1], kwargs.get("bpm"), kwargs.get("course_level")))
+        return orig_polish(*args, **kwargs)
+
+    def spy_reconcile(*args, **kwargs):
+        reconcile_calls.append((kwargs.get("bpm"), dict(kwargs.get("course_levels") or {})))
+        return orig_reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(train_mod, "_gogo_probs_to_ranges", spy_gogo)
+    monkeypatch.setattr(train_mod, "_polish_ml_course_tokens", spy_polish)
+    monkeypatch.setattr(train_mod, "_reconcile_ml_course_suite", spy_reconcile)
+
+    cfg = ModelConfig(d_model=32, n_heads=4, enc_layers=1, dec_layers=1, ff_dim=64, dropout=0.0, max_train_len=96)
+    model = TaikoChartTransformer(cfg)
+
+    res = train_mod.evaluate_autoregressive_namco(
+        model=model,
+        cache_dir=tmp_path,
+        songs=[song_entry],
+        device=torch.device("cpu"),
+        use_bf16=False,
+        max_songs=1,
+    )
+    assert res["n_songs"] == 1
+    assert gogo_calls == [190.0]
+    assert polish_calls == [
+        ("Easy", 190.0, 3),
+        ("Normal", 190.0, 5),
+        ("Hard", 190.0, 7),
+        ("Oni", 190.0, 9),
+    ]
+    assert reconcile_calls == [(190.0, {"Easy": 3, "Normal": 5, "Hard": 7, "Oni": 9})]
+
 
 
 

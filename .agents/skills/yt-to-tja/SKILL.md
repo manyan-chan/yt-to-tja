@@ -58,7 +58,7 @@ Verify from the printed summary:
 
 ### 3. Train or Resume `TaikoChartTransformer`
 
-Trains the 19.73M-parameter model in `bf16` FlashAttention on `cuda:1` (~2.25 min/epoch with `batch_size=24`, ~58 min for 25 epochs). Best inference weights save to `models/taiko_transformer_best.pt` (selected strictly by `val_note`, not total loss with `val_gogo`).
+Trains the 19.73M-parameter model in `bf16` FlashAttention on `cuda:1` (~2.25 min/epoch with `batch_size=24`, ~58 min for 25 epochs). Best inference weights save to `models/taiko_transformer_best.pt` (selected by composite `val_select = val_note + val_gogo_select_weight * (0.5 * val_gogo + 0.5 * (1 - gogo_f1))`).
 
 ```powershell
 # Fresh training run
@@ -89,6 +89,6 @@ Run after any change to analysis, chart generation, TJA formatting, or ML code:
 - **TJA syntax rules (`validate_tja`):**
   - Measure character counts must be in `(1, 2, 4, 8, 12, 16, 24, 32, 48, 64)`.
   - Every `5`/`6`/`7`/`9` roll/balloon must close with `8` before any hit note or `#END`, with no stray `8`.
-  - `BALLOON:` header entry count must equal the exact number of `'7'` notes in that course.
+  - `BALLOON:` header entry count must equal the exact number of `'7'`/`'9'` (balloon/kusudama) notes in that course.
   - `#GOGOSTART` / `#GOGOEND` must be strictly balanced and closed before `#END`.
 - **Artifact hygiene:** Keep `data/` and `models/*.pt` gitignored; never commit large caches or weights.

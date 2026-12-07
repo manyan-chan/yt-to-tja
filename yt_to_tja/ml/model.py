@@ -44,9 +44,10 @@ class ModelConfig:
     dropout: float = 0.10
     max_train_len: int = 1536  # 32 measures of 4/4 (128 beats, ~50s)
     max_rope_len: int = 16384
-    # v2/v3 Go-Go head regularization & multi-scale temporal pooling (defaults False so v1/v2 checkpoints load seamlessly)
+    # v2/v3 Go-Go head regularization & multi-scale/global pooling (defaults False so v1/v2 checkpoints load seamlessly)
     gogo_pooling: bool = False
     gogo_multiscale: bool = False
+    gogo_global_bigru: bool = False
     gogo_bar_dim: int = 192
     gogo_dropout: float = 0.35
     gogo_pool_size: int = 48
@@ -244,6 +245,248 @@ class MultiScaleGoGoHead(nn.Module):
         return self.out_mlp(fused)
 
 
+class _BarTransformerLayer(nn.Module):
+    """Lightweight bidirectional RoPE Transformer block over bar sequences `[B, M, H]` with optional valid mask."""
+
+    def __init__(self, d_bar: int, n_heads: int = 4, ff_dim: int = 256, dropout: float = 0.35) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = d_bar // n_heads
+        self.dropout = dropout
+        self.norm1 = RMSNorm(d_bar)
+        self.qkv = nn.Linear(d_bar, 3 * d_bar, bias=False)
+        self.proj = nn.Linear(d_bar, d_bar, bias=False)
+        self.attn_drop = nn.Dropout(dropout)
+        self.norm2 = RMSNorm(d_bar)
+        self.ffn = SwiGLU(d_bar, ff_dim, dropout=dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: RotaryEmbedding,
+        valid_bar_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        B, M, C = x.shape
+        h = self.norm1(x)
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        q = q.view(B, M, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, M, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, M, self.n_heads, self.head_dim).transpose(1, 2)
+        q = rope(q, offset=0)
+        k = rope(k, offset=0)
+
+        attn_mask: Optional[torch.Tensor] = None
+        if valid_bar_mask is not None:
+            # Broadcast [B, 1, 1, M] boolean mask (True = attend, False = ignore padded bars)
+            attn_mask = valid_bar_mask[:, None, None, :]
+
+        out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout if self.training else 0.0,
+            is_causal=False,
+        )
+        out = out.transpose(1, 2).contiguous().view(B, M, C)
+        x = x + self.attn_drop(self.proj(out))
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class GlobalGoGoHead(nn.Module):
+    """v3.1 full-song Go-Go / chorus classifier operating purely on 104-dim song-structure features
+    (Demucs stem stats, song-wide loudness percentile ranks, far-bar earlier/later chorus repetition,
+    bar novelty, 1-bar entry/exit deltas, song progress, 4-bar hypermeter) through a 3-layer
+    bar-level bidirectional RoPE Transformer & multi-scale boundary convs.
+
+    Deliberately decoupled from Stage-1 tick-level `enc_out` so it cannot overfit to training-song
+    timbre memorization, yielding calibrated full-song chorus probabilities and sharp boundaries.
+    """
+
+    AUX_DIM = 104
+
+    def __init__(self, d_model: int, hidden: int = 128, dropout: float = 0.40) -> None:
+        super().__init__()
+        # Ensure hidden is divisible by 4 heads
+        h = max(64, (int(hidden) // 4) * 4)
+        self.aux_norm_in = RMSNorm(self.AUX_DIM)
+        self.aux_proj = nn.Linear(self.AUX_DIM, h)
+        self.in_drop = nn.Dropout(dropout * 0.85)
+
+        self.bar_rope = RotaryEmbedding(h // 4, max_len=1024)
+        self.bar_blocks = nn.ModuleList(
+            [
+                _BarTransformerLayer(h, n_heads=4, ff_dim=h * 2, dropout=dropout * 0.85)
+                for _ in range(3)
+            ]
+        )
+        self.bar_norm = RMSNorm(h)
+
+        # Multi-scale local boundary convs (k=3 crisp chorus edges, k=7 4-8 bar phrase envelope)
+        branch = h // 2
+        self.bound_conv3 = nn.Conv1d(h, branch, kernel_size=3, padding=1)
+        self.bound_conv7 = nn.Conv1d(h, branch, kernel_size=7, padding=3)
+
+        fuse_dim = 2 * h + 2 * branch
+        self.fuse_norm = RMSNorm(fuse_dim)
+        self.out_mlp = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(fuse_dim, h),
+            nn.SiLU(),
+            nn.Dropout(dropout * 0.75),
+            nn.Linear(h, 1),
+        )
+
+    @staticmethod
+    def _rank01_batch(vals: torch.Tensor) -> torch.Tensor:
+        """Compute per-song percentile rank in `[0, 1]` along bar dim=1 for `[B, M, K]`."""
+        B, M, K = vals.shape
+        if M <= 1:
+            return torch.full_like(vals, 0.5)
+        order = torch.argsort(vals, dim=1)
+        lin = torch.linspace(0.0, 1.0, M, device=vals.device, dtype=vals.dtype).view(1, M, 1).expand(B, M, K)
+        ranks = torch.empty_like(vals)
+        ranks.scatter_(1, order, lin)
+        return ranks
+
+    @staticmethod
+    def extract_bar_aux(
+        audio_feats: Optional[torch.Tensor],
+        cont_feats: Optional[torch.Tensor],
+        num_bars: int,
+        pool: int,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Compute `[B, num_bars, 104]` bar-level song-structure & Demucs/repetition summary."""
+        B, M = batch_size, num_bars
+        e_mean = torch.zeros((B, M, 20), device=device, dtype=torch.float32)
+        e_max = torch.zeros((B, M, 20), device=device, dtype=torch.float32)
+        e_std = torch.zeros((B, M, 20), device=device, dtype=torch.float32)
+        f_mean = torch.zeros((B, M, 1), device=device, dtype=torch.float32)
+        f_max = torch.zeros((B, M, 1), device=device, dtype=torch.float32)
+        sim_nov = torch.zeros((B, M, 7), device=device, dtype=torch.float32)
+
+        if audio_feats is not None:
+            _, T, C = audio_feats.shape
+            rem = T % pool
+            if rem != 0:
+                pad_n = pool - rem
+                af_pad = torch.cat([audio_feats, audio_feats[:, -1:, :].expand(B, pad_n, C)], dim=1)
+            else:
+                af_pad = audio_feats
+            af_b = af_pad.float().view(B, M, pool, C)  # [B, M, pool, C]
+
+            if C >= 196:
+                n_copy = min(20, C - 192)
+                e_slice = af_b[:, :, :, 192 : 192 + n_copy]
+                e_mean[:, :, :n_copy] = e_slice.mean(dim=2)
+                e_max[:, :, :n_copy] = e_slice.amax(dim=2)
+                e_std[:, :, :n_copy] = e_slice.std(dim=2, unbiased=False)
+
+            if C >= 192:
+                flux_bar = af_b[:, :, :, 144:192].mean(dim=-1)  # [B, M, pool]
+                f_mean[:, :, 0] = flux_bar.mean(dim=2)
+                f_max[:, :, 0] = flux_bar.amax(dim=2)
+
+            if C >= 48:
+                mel = af_b[:, :, :, :48].mean(dim=2)  # [B, M, 48]
+                mel = mel - mel.mean(dim=-1, keepdim=True)
+                mel_u = F.normalize(mel, dim=-1, eps=1e-5)
+                if M >= 2:
+                    adj_sim = (mel_u[:, 1:] * mel_u[:, :-1]).sum(dim=-1)  # [B, M-1]
+                    sim_nov[:, 1:, 5] = (1.0 - adj_sim).clamp(0.0, 2.0)   # novelty vs prev bar
+                    sim_nov[:, :-1, 6] = (1.0 - adj_sim).clamp(0.0, 2.0)  # novelty vs next bar
+                if M >= 12:
+                    sim = torch.bmm(mel_u, mel_u.transpose(1, 2))  # [B, M, M]
+                    idx = torch.arange(M, device=device)
+                    gap = min(12, max(4, M // 3))
+                    diff = idx[:, None] - idx[None, :]  # [M, M]
+                    far = diff.abs() >= gap
+                    sim_far = sim.masked_fill(~far.unsqueeze(0), -1.0)
+                    sim_nov[:, :, 0] = sim_far.amax(dim=-1).clamp(-1.0, 1.0)
+                    k_top = min(3, max(1, int(far.sum(dim=-1).min().item())))
+                    sim_nov[:, :, 1] = sim_far.topk(k=k_top, dim=-1).values.mean(dim=-1).clamp(-1.0, 1.0)
+                    sim_nov[:, :, 2] = ((sim > 0.55) & far.unsqueeze(0)).float().mean(dim=-1)
+                    # Earlier vs later repetition (distinguishes Chorus 1 vs Final Chorus!)
+                    far_prev = diff >= gap
+                    far_next = (-diff) >= gap
+                    sim_nov[:, :, 3] = sim.masked_fill(~far_prev.unsqueeze(0), -1.0).amax(dim=-1).clamp(-1.0, 1.0)
+                    sim_nov[:, :, 4] = sim.masked_fill(~far_next.unsqueeze(0), -1.0).amax(dim=-1).clamp(-1.0, 1.0)
+
+        # Song-wide percentile ranks [0..1] of mix RMS, 4 stem RMS, 4 stem flux, mix flux (10 dims)
+        rank_src = torch.cat(
+            [e_mean[:, :, 0:1], e_mean[:, :, 4:12], f_mean],
+            dim=-1,
+        )  # [B, M, 10]
+        ranks = GlobalGoGoHead._rank01_batch(rank_src)
+
+        # Song position, tempo/meter & 4-bar hypermeter phase (9 dims)
+        prog = torch.linspace(0.0, 1.0, M, device=device, dtype=torch.float32).view(1, M, 1).expand(B, M, 1)
+        lbpm = torch.zeros((B, M, 1), device=device, dtype=torch.float32)
+        mlen = torch.zeros((B, M, 1), device=device, dtype=torch.float32)
+        if cont_feats is not None:
+            _, T, Cc = cont_feats.shape
+            rem = T % pool
+            if rem != 0:
+                pad_n = pool - rem
+                cf_pad = torch.cat([cont_feats, cont_feats[:, -1:, :].expand(B, pad_n, Cc)], dim=1)
+            else:
+                cf_pad = cont_feats
+            cf_b = cf_pad.float().view(B, M, pool, Cc).mean(dim=2)
+            if Cc >= 1:
+                lbpm = cf_b[:, :, 0:1]
+            if Cc >= 2:
+                mlen = cf_b[:, :, 1:2]
+            if Cc >= 3:
+                prog = cf_b[:, :, 2:3]
+        dist_end = (1.0 - prog).clamp(0.0, 1.0)
+        log_m = torch.full((B, M, 1), math.log2(max(8.0, float(M)) / 64.0), device=device, dtype=torch.float32)
+        m4 = F.one_hot(torch.arange(M, device=device) % 4, num_classes=4).float().unsqueeze(0).expand(B, M, 4)
+
+        # 1-bar entry/exit energy jump deltas (mix 4 + 4 stems = 8 + 8 = 16 dims)
+        rms_seq = e_mean[:, :, :8]
+        d_prev = torch.zeros_like(rms_seq)
+        d_next = torch.zeros_like(rms_seq)
+        if M >= 2:
+            diff_r = rms_seq[:, 1:] - rms_seq[:, :-1]
+            d_prev[:, 1:] = diff_r
+            d_next[:, :-1] = diff_r
+
+        aux = torch.cat(
+            [e_mean, e_max, e_std, f_mean, f_max, ranks, prog, dist_end, log_m, lbpm, mlen, m4, sim_nov, d_prev, d_next],
+            dim=-1,
+        )  # [B, M, 104]
+        return aux.to(dtype)
+
+    def forward_bars(
+        self,
+        bar_feat: Optional[torch.Tensor],
+        bar_aux: torch.Tensor,
+        valid_bar_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Forward directly on bar-level song-structure tensor `bar_aux [B, M, 104]` -> `[B, M, 1]`."""
+        x = self.in_drop(self.aux_proj(self.aux_norm_in(bar_aux)))
+        for blk in self.bar_blocks:
+            x = blk(x, self.bar_rope, valid_bar_mask=valid_bar_mask)
+        x = self.bar_norm(x)
+
+        if valid_bar_mask is not None:
+            m_f = valid_bar_mask.to(x.dtype).unsqueeze(-1)  # [B, M, 1]
+            mean_x = (x * m_f).sum(dim=1, keepdim=True) / m_f.sum(dim=1, keepdim=True).clamp_min(1.0)
+        else:
+            mean_x = x.mean(dim=1, keepdim=True)
+        x_rel = x - mean_x
+
+        xt = x.transpose(1, 2)
+        c3 = F.silu(self.bound_conv3(xt)).transpose(1, 2)
+        c7 = F.silu(self.bound_conv7(xt)).transpose(1, 2)
+        fused = self.fuse_norm(torch.cat([x, x_rel, c3, c7], dim=-1))
+        return self.out_mlp(fused)
+
+
 class TaikoChartTransformer(nn.Module):
     """Hybrid Bidirectional Audio Encoder + 1-to-1 Aligned Causal Chart Decoder."""
 
@@ -274,9 +517,16 @@ class TaikoChartTransformer(nn.Module):
         self.enc_norm = RMSNorm(d)
 
         # Auxiliary song-level Go-Go Time predictor from bidirectional audio encoder
-        if cfg.gogo_multiscale:
+        if cfg.gogo_global_bigru:
+            # v3.1: full-song BiGRU + Demucs/progress/self-similarity chorus classifier
+            self.gogo_head: nn.Module = GlobalGoGoHead(
+                d_model=d,
+                hidden=min(128, max(64, cfg.gogo_bar_dim // 2)),
+                dropout=max(0.35, cfg.gogo_dropout),
+            )
+        elif cfg.gogo_multiscale:
             # v3: bar-level mean+max pooling + multi-scale temporal convs (3/7/15 bars) + window contrast
-            self.gogo_head: nn.Module = MultiScaleGoGoHead(
+            self.gogo_head = MultiScaleGoGoHead(
                 d_model=d,
                 bar_dim=cfg.gogo_bar_dim,
                 dropout=cfg.gogo_dropout,
@@ -358,18 +608,10 @@ class TaikoChartTransformer(nn.Module):
         for blk in self.enc_blocks:
             x, _ = blk(x, self.rope, pos_offset=0)
         enc_out = self.enc_norm(x)
-        gogo_logits = self._predict_gogo(enc_out)
+        gogo_logits = self._predict_gogo(enc_out, audio_feats=audio_feats, cont_feats=cont_feats)
         return enc_out, gogo_logits
 
-    def _predict_gogo(self, enc_out: torch.Tensor) -> torch.Tensor:
-        """Predict per-tick Go-Go logits [B, T], optionally via fixed-block measure mean+max pooling.
-
-        Note: pooling uses fixed ``gogo_pool_size`` (48-tick) blocks, which aligns cleanly with 4/4
-        barlines (including all live inference) but spans barlines on non-4/4 training meters (3/4, 5/4).
-        """
-        if not (self.cfg.gogo_pooling or self.cfg.gogo_multiscale):
-            return self.gogo_head(enc_out).squeeze(-1)
-
+    def _pool_bars(self, enc_out: torch.Tensor) -> Tuple[torch.Tensor, int, int]:
         B, T, D = enc_out.shape
         pool = max(1, int(self.cfg.gogo_pool_size))
         rem = T % pool
@@ -380,10 +622,39 @@ class TaikoChartTransformer(nn.Module):
             enc_padded = enc_out
         num_bars = enc_padded.shape[1] // pool
         bars = enc_padded.view(B, num_bars, pool, D)
-        bar_mean = bars.mean(dim=2)
-        bar_max = bars.amax(dim=2)
-        bar_feat = torch.cat([bar_mean, bar_max], dim=-1)  # [B, num_bars, 2*D]
-        bar_logits = self.gogo_head(bar_feat).squeeze(-1)  # [B, num_bars]
+        bar_feat = torch.cat([bars.mean(dim=2), bars.amax(dim=2)], dim=-1)  # [B, num_bars, 2*D]
+        return bar_feat, num_bars, pool
+
+    def _predict_gogo(
+        self,
+        enc_out: torch.Tensor,
+        audio_feats: Optional[torch.Tensor] = None,
+        cont_feats: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Predict per-tick Go-Go logits [B, T], optionally via fixed-block measure mean+max pooling.
+
+        Note: pooling uses fixed ``gogo_pool_size`` (48-tick) blocks, which aligns cleanly with 4/4
+        barlines (including all live inference) but spans barlines on non-4/4 training meters (3/4, 5/4).
+        """
+        if not (self.cfg.gogo_pooling or self.cfg.gogo_multiscale or self.cfg.gogo_global_bigru):
+            return self.gogo_head(enc_out).squeeze(-1)
+
+        B, T, _ = enc_out.shape
+        bar_feat, num_bars, pool = self._pool_bars(enc_out)
+        if self.cfg.gogo_global_bigru:
+            assert isinstance(self.gogo_head, GlobalGoGoHead)
+            bar_aux = GlobalGoGoHead.extract_bar_aux(
+                audio_feats=audio_feats,
+                cont_feats=cont_feats,
+                num_bars=num_bars,
+                pool=pool,
+                batch_size=B,
+                device=enc_out.device,
+                dtype=enc_out.dtype,
+            )
+            bar_logits = self.gogo_head.forward_bars(bar_feat, bar_aux).squeeze(-1)  # [B, num_bars]
+        else:
+            bar_logits = self.gogo_head(bar_feat).squeeze(-1)  # [B, num_bars]
         return bar_logits.repeat_interleave(pool, dim=1)[:, :T]
 
     @torch.no_grad()
@@ -435,7 +706,11 @@ class TaikoChartTransformer(nn.Module):
             weight_acc[:, s:e] += w[None, :]
 
         enc_out = (enc_acc / weight_acc.clamp_min(1e-6)[:, :, None]).to(dtype)
-        gogo_logits = (gogo_acc / weight_acc.clamp_min(1e-6)).to(dtype)
+        if self.cfg.gogo_global_bigru:
+            # Run full-song GlobalGoGoHead ONCE across all measures so BiGRU & self-similarity see the entire song!
+            gogo_logits = self._predict_gogo(enc_out, audio_feats=audio_feats, cont_feats=cont_feats).to(dtype)
+        else:
+            gogo_logits = (gogo_acc / weight_acc.clamp_min(1e-6)).to(dtype)
         return enc_out, gogo_logits
 
     def build_cond(

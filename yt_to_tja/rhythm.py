@@ -101,7 +101,7 @@ def _compute_balloon_hits(roll_dur_sec: float, preset: DifficultyPreset) -> int:
     # Allow 2 hits on very short high-BPM Easy/Normal balloons (<0.5s) so HPS never exceeds course ceiling
     min_hits = 2 if (preset.name in ("Easy", "Normal") and roll_dur_sec < 0.52) else 3
     if max_fair < min_hits:
-        return max(2, max_fair)
+        return max(1, max_fair)
     return max(min_hits, min(max_fair, hits))
 
 

@@ -186,16 +186,19 @@ def _gogo_probs_to_ranges(
             # Leave at least 4 measures for outro/cadence if the song is long enough
             max_end = min(num_measures - 5, s_last + max_prior_len - 1) if num_measures >= 32 else num_measures - 2
             cur_end = e_last
+            other_bars = sum(e - s + 1 for s, e in merged[:-1])
+            max_total_bars = int(0.52 * num_measures)
             # Extend in 4-bar phrase chunks while energy remains >= 78% of chorus RMS
+            # and total Go-Go share stays within the Namco ceiling (<= 52% of song)
             while cur_end + 4 <= max_end:
+                if (other_bars + ((cur_end + 4) - s_last + 1)) > max_total_bars:
+                    break
                 chunk_rms = float(np.mean(bar_rms[cur_end + 1 : cur_end + 5]))
                 if chunk_rms >= 0.78 * span_rms:
                     cur_end += 4
                 else:
                     break
-            # Respect Namco Go-Go share ceiling (<= 52% of song)
-            other_bars = sum(e - s + 1 for s, e in merged[:-1])
-            if (other_bars + (cur_end - s_last + 1)) <= int(0.52 * num_measures):
+            if cur_end > e_last:
                 merged[-1] = (s_last, cur_end)
 
     return merged
@@ -476,6 +479,8 @@ def assemble_tja_from_tokens(
         f"OFFSET:{format_tja_offset(offset_sec)}",
         f"DEMOSTART:{demo_start_sec:.2f}",
         f"GENRE:{genre_hdr}",
+        "SONGVOL:100",
+        "SEVOL:100",
         "SCOREMODE:2",
         "",
     ]
@@ -569,7 +574,7 @@ def assemble_tja_from_tokens(
         ka_tot = ka + big_ka
         if don_tot + ka_tot > 0:
             don_pct = int(round(100.0 * don_tot / (don_tot + ka_tot)))
-            don_ka_ratio = f"{don_pct}% / {100 - don_pct}%"
+            don_ka_ratio = f"{don_pct}% Don / {100 - don_pct}% Ka"
         else:
             don_ka_ratio = "0% / 0%"
 
@@ -821,6 +826,8 @@ def generate_tja_ml(
             ticks_per_meas=ticks_per_meas,
             bpm=dom_bpm,
         )
+        # Keep analysis.gogo_ranges synced with the fused ML Go-Go spans so UI/CLI summaries agree with chart.tja
+        analysis.gogo_ranges = list(gogo_ranges)
     else:
         gogo_ranges = []
 

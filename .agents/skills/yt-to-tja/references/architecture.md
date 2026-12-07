@@ -18,7 +18,7 @@ YouTube URL / Local Audio
 
 ### How Demucs GPU and ML Transformer Interact
 - **Shared timing:** When `--style "ML Transformer" --stem-mode demucs` is used, Demucs (`htdemucs`) runs on `cuda:1` inside `analyzer.py` to provide isolated drum/bass signals for BPM, `#BPMCHANGE`, and Measure 1 `OFFSET`.
-- **Separate note generation (v1):** `TaikoChartTransformer` currently consumes multi-scale log-Mel + onset flux extracted directly from the mixed `audio.ogg` (not the 4 Demucs stems). Feeding cached Demucs stem features into the Transformer is a planned v2 upgrade.
+- **Demucs stem features (v3):** `TaikoChartTransformer` consumes 212-dim features (`196` base multi-scale log-Mel + onset flux + band energies, plus `16` Demucs 4-stem channels for drums/bass/other/vocals). Older v1/v2 `196`-dim checkpoints remain supported by slicing `[:196]`.
 
 ---
 
@@ -32,7 +32,7 @@ YouTube URL / Local Audio
 | `yt_to_tja/analyzer.py` | Zero-drift BPM, `#BPMCHANGE`, downbeat `OFFSET`, HPSS/Demucs timbre, Go-Go, phrase similarity, triplets |
 | `yt_to_tja/generator.py` | Procedural Namco generator (`generate_tja`), dynamic `LEVEL`, Shin-uchi scoring, and `validate_tja` |
 | `yt_to_tja/pipeline.py` | End-to-end orchestration dispatching between `generate_tja` and `generate_tja_ml` |
-| `yt_to_tja/ml/__init__.py` | Shared constants (`TICKS_PER_BEAT=12`, token IDs `0..10`, course/genre ID maps, `AUDIO_FEAT_DIM=196`) |
+| `yt_to_tja/ml/__init__.py` | Shared constants (`TICKS_PER_BEAT=12`, token IDs `0..10`, course/genre ID maps, `BASE_AUDIO_FEAT_DIM=196`, `STEM_FEAT_DIM=16`, `AUDIO_FEAT_DIM=212`) |
 | `yt_to_tja/ml/tja_parser.py` | OpenTaiko Hub `.tja` parser (`#BPMCHANGE`, `#MEASURE`, `#DELAY`, `#BRANCHSTART`, `#GOGOSTART`) + `compress_measure_tokens` |
 | `yt_to_tja/ml/features.py` | `MultiScaleMelExtractor` (GPU/CPU) + `build_grid_from_analysis` |
 | `yt_to_tja/ml/build_dataset.py` | Parallel audio loader + GPU extractor building `data/namco_cache/` and `manifest.json` |
@@ -49,11 +49,12 @@ YouTube URL / Local Audio
 - **48 ticks per 4/4 measure** (`36` for 3/4, `24` for 2/4, `60` for 5/4) losslessly represents `1, 2, 3, 4, 6, 8, 12, 16, 24, 48` divisions (~99% of official Namco measures, including mixed 16th + triplet bars).
 - At output time, `compress_measure_tokens()` divides each 48-tick bar by the `gcd` of non-zero note indices into clean `VALID_MEASURE_DIVISORS`.
 
-### Audio Features (`AUDIO_FEAT_DIM = 196`, `float16`)
+### Audio Features (`AUDIO_FEAT_DIM = 212`, `float16`)
 Computed at `sr=22050`, `hop=256` (~11.61 ms/frame) on GPU, sampled as the mean at `tick_time + 5 ms` and `tick_time + 20 ms`:
 - `0..143`: 3-scale per-song z-normalized log-Mel spectrograms (`n_fft = 512, 1024, 2048`, 48 Mel bins each, 30–10000 Hz).
 - `144..191`: Positive 2-frame (~23 ms) spectral flux on the `n_fft=1024` log-Mel spectrogram.
 - `192..195`: 4 song-normalized loudness/band envelopes (`RMS`, `low 30–200 Hz`, `mid 200–2500 Hz`, `high 2500–10000 Hz`).
+- `196..211`: 16 Demucs 4-stem (`drums`/`bass`/`other`/`vocals`) RMS, onset flux, chorus contrast, and percussion/mix cues (sliced to `[:196]` for v1/v2 checkpoints).
 
 ### Token Vocabulary (`NUM_NOTE_CLASSES = 10`, `VOCAB_SIZE = 11`)
 | ID | Meaning | TJA Output |
