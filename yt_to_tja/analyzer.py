@@ -2123,6 +2123,7 @@ def analyze_audio(
         triplet_steps=triplet_steps,
         stem_backend=stem_backend,
         measure_active_layers=measure_active_layers,
+        demucs_stems=stems,
         median_centroid=median_centroid,
         median_bandwidth=median_bandwidth,
         rms_percentiles=rms_percentiles,

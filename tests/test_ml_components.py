@@ -151,7 +151,7 @@ def test_generate_tja_ml_validates_cleanly(tmp_path: Path):
         steps=[],
     )
     meta = SongMetadata(title="ML Smoke Test", artist="Unit Test", duration_sec=8.0)
-    chart_cfg = ChartConfig(difficulties=["Easy", "Normal", "Hard", "Oni"])
+    chart_cfg = ChartConfig(difficulties=["Easy", "Normal", "Hard", "Oni"], stem_mode="fast")
 
     tja_text, stats = generate_tja_ml(
         audio_path=audio_path,
@@ -195,9 +195,9 @@ def test_polish_ml_fixes_ping_pong_clearance_repetition_grammar_and_finale():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.8
-    feats[:, -4] = 0.85
-    feats[:, -3] = 0.7  # low
-    feats[:, -1] = 0.4  # high
+    feats[:, 192] = 0.85
+    feats[:, 193] = 0.7  # low
+    feats[:, 195] = 0.4  # high
     cfg = ChartConfig(difficulties=["Easy", "Normal", "Hard", "Oni"])
     gogo = [(16, 23)]
 
@@ -563,8 +563,8 @@ def test_polish_breaks_long_monochrome_don_walls_with_musical_subphrases():
     nm = 20
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
-    feats[:, -3] = 0.4  # low
-    feats[:, -1] = 0.7  # high
+    feats[:, 193] = 0.4  # low
+    feats[:, 195] = 0.7  # high
     cfg = ChartConfig(difficulties=["Normal", "Hard"], drumroll_sensitivity=0.0)
 
     # 80 consecutive solid-Don 8th notes on Hard (with 3-note 16th clusters inside)
@@ -618,7 +618,7 @@ def test_polish_and_evaluator_local_big_note_cap_intro_blips_and_finale_clearanc
     nm = 48
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
-    feats[:, -4] = 0.8
+    feats[:, 192] = 0.8
     cfg = ChartConfig(difficulties=["Hard", "Oni"], drumroll_sensitivity=0.0)
 
     # 2. Hard: stray intro blip at m=3 followed by 14 empty bars, plus a 4-bar Big-Note hallucination burst (12 big notes in 4 bars, <11% global!)
@@ -710,9 +710,9 @@ def test_polish_oni_even_16ths_same_color_chunking_8th_groove_and_beat4_bias():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.4
-    feats[:, -4] = 0.6
-    feats[:, -3] = 0.5
-    feats[:, -1] = 0.55
+    feats[:, 192] = 0.6
+    feats[:, 193] = 0.5
+    feats[:, 195] = 0.55
     cfg = ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.0)
 
     # Craft Oni sequence with:
@@ -786,10 +786,10 @@ def test_reconcile_ml_course_suite_ratios_gogo_lift_quiet_intro_and_finale():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.4, dtype=np.float32)
     feats[:, 144:192] = 0.5
-    feats[:, -4] = 0.7
+    feats[:, 192] = 0.7
     # Bar 0 is silent; bars 1..4 are active quiet intro vocals; bars 5..35 are main song
-    feats[:48, -4] = 0.02
-    feats[48 : 5 * 48, -4] = 0.45
+    feats[:48, 192] = 0.02
+    feats[48 : 5 * 48, 192] = 0.45
     gogo_ranges = [(20, 31)]
     cfg = ChartConfig(difficulties=["Easy", "Normal", "Hard", "Oni"], drumroll_sensitivity=0.0)
 
@@ -875,9 +875,9 @@ def test_polish_pass3b_live_odd_ratio_and_normal_8th_chain_cap():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.6
-    feats[:, -4] = 0.7
-    feats[:, -3] = 0.6
-    feats[:, -1] = 0.4
+    feats[:, 192] = 0.7
+    feats[:, 193] = 0.6
+    feats[:, 195] = 0.4
     cfg = ChartConfig(difficulties=["Oni"], drumroll_sensitivity=0.0, big_note_sensitivity=0.0)
 
     oni_raw = np.zeros(T, dtype=np.int64)
@@ -938,7 +938,7 @@ def test_audio_phrase_symmetry_breath_protection_and_groove_grouping():
     T = nm * 48
     rng = np.random.default_rng(123)
     feats = np.zeros((T, AUDIO_FEAT_DIM), dtype=np.float32)
-    feats[:, -4] = 0.75
+    feats[:, 192] = 0.75
     # Create distinct 4-bar audio motif for bars 0..3 and repeat it on bars 8..11
     motif_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
     other_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
@@ -1006,11 +1006,11 @@ def test_musical_finale_strong_beat_landing_and_closing_cadence():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.6
-    feats[:, -4] = 0.85
+    feats[:, 192] = 0.85
     # Realistic audio decay: bar 28 strong through beat 1..3, bar 29 Beat 1 strong landing, bars 30-31 fadeout
-    feats[29 * 48 : 29 * 48 + 12, -4] = 0.82
-    feats[29 * 48 + 12 : 30 * 48, -4] = 0.35
-    feats[30 * 48 :, -4] = 0.08
+    feats[29 * 48 : 29 * 48 + 12, 192] = 0.82
+    feats[29 * 48 + 12 : 30 * 48, 192] = 0.35
+    feats[30 * 48 :, 192] = 0.08
     feats[29 * 48 : 29 * 48 + 12, 144:192] = 0.90
     feats[29 * 48 + 12 :, 144:192] = 0.15
     cfg = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.0)
@@ -1081,9 +1081,9 @@ def test_hard_16th_combo_density_scales_with_length_and_flagged_by_evaluator():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.85  # High-energy 200 BPM boss track flux
-    feats[:, -4] = 0.85
-    feats[:, -3] = 0.55
-    feats[:, -1] = 0.45
+    feats[:, 192] = 0.85
+    feats[:, 193] = 0.55
+    feats[:, 195] = 0.45
     gogo = [(32, 47), (96, 119), (136, 151)]
     cfg = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.0)
 
@@ -1157,7 +1157,7 @@ def test_length_scaled_specials_gogo_spans_and_hard_breathing_check():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.7
-    feats[:, -4] = 0.8
+    feats[:, 192] = 0.8
     cfg = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.5)
     gogo = [(24, 39), (88, 103), (152, 167)]
 
@@ -1320,9 +1320,9 @@ def test_hard_continuous_chain_cap_barline_clusters_and_evaluator_rubric():
     gogo_set = set(range(20, 32))
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.75
-    feats[:, -4] = 0.85
-    feats[:, -3] = 0.55
-    feats[:, -1] = 0.45
+    feats[:, 192] = 0.85
+    feats[:, 193] = 0.55
+    feats[:, 195] = 0.45
     cfg = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.0)
 
     hard_raw = np.zeros(T, dtype=np.int64)
@@ -1448,7 +1448,7 @@ def test_hard_continuous_chain_cap_barline_clusters_and_evaluator_rubric():
     # Direct _run_light_safety_cleanup check on raw 25-note wall + 1110 | 1110
     raw_clean = hard_raw.copy()
     _run_light_safety_cleanup(
-        raw_clean, "Hard", nm, feats[:, -4], feats[:, -3], feats[:, -1],
+        raw_clean, "Hard", nm, feats[:, 192], feats[:, 193], feats[:, 195],
         gogo_ranges=gogo, flux=feats[:, 144], bpm=200.0,
     )
     assert _max_fast_chain(raw_clean, gogo_set, only_gogo=False) <= 8
@@ -1470,7 +1470,7 @@ def test_audio_grounded_don_ka_fidelity_in_polish():
     T = nm * 48
     rng = np.random.default_rng(42)
     feats = np.zeros((T, AUDIO_FEAT_DIM), dtype=np.float32)
-    feats[:, -4] = 0.8
+    feats[:, 192] = 0.8
     base_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
     ortho_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
     # Construct ~0.89 Mel cosine (cos ~ 1 / sqrt(1 + 0.52^2) ~ 0.887)
@@ -1503,16 +1503,16 @@ def test_audio_grounded_don_ka_fidelity_in_polish():
         feats_inv[b + 24 : b + 36, 144:192] = 0.9
         feats_inv[b + 12 : b + 24, 144:192] = 0.1
         feats_inv[b + 36 : b + 48, 144:192] = 0.1
-        feats_inv[b : b + 48, -3] = 0.8
-        feats_inv[b : b + 48, -1] = 0.3
+        feats_inv[b : b + 48, 193] = 0.8
+        feats_inv[b : b + 48, 195] = 0.3
     for m in range(8, 12):
         b = m * 48
         feats_inv[b : b + 12, 144:192] = 0.1
         feats_inv[b + 24 : b + 36, 144:192] = 0.1
         feats_inv[b + 12 : b + 24, 144:192] = 0.9
         feats_inv[b + 36 : b + 48, 144:192] = 0.9
-        feats_inv[b : b + 48, -3] = 0.3
-        feats_inv[b : b + 48, -1] = 0.8
+        feats_inv[b : b + 48, 193] = 0.3
+        feats_inv[b : b + 48, 195] = 0.8
 
     toks_inv = toks.copy()
     _apply_audio_phrase_symmetry(toks_inv, "Hard", nm, feats_inv, [], ticks_per_meas=48)
@@ -1522,7 +1522,7 @@ def test_audio_grounded_don_ka_fidelity_in_polish():
 
     # 1c. Mid-high Mel (~0.935) + matching flux/timbre contour copies rhythm while keeping target Don/Ka colors
     feats_mid = np.zeros((T, AUDIO_FEAT_DIM), dtype=np.float32)
-    feats_mid[:, -4] = 0.8
+    feats_mid[:, 192] = 0.8
     feats_mid[0 : 4 * 48, :48] = base_mel
     feats_mid[4 * 48 : 8 * 48, :48] = rng.standard_normal((4 * 48, 48)).astype(np.float32)
     # 0.37 noise -> cos ~ 1 / sqrt(1 + 0.37^2) ~ 0.938 (in [0.92, 0.95) rhythm-only tier!)
@@ -1534,10 +1534,10 @@ def test_audio_grounded_don_ka_fidelity_in_polish():
         feats_mid[b + 12 : b + 24, 144:192] = 0.2
         feats_mid[b + 24 : b + 36, 144:192] = 0.9
         feats_mid[b + 36 : b + 48, 144:192] = 0.2
-        feats_mid[b : b + 24, -3] = 0.7
-        feats_mid[b : b + 24, -1] = 0.4
-        feats_mid[b + 24 : b + 48, -3] = 0.4
-        feats_mid[b + 24 : b + 48, -1] = 0.7
+        feats_mid[b : b + 24, 193] = 0.7
+        feats_mid[b : b + 24, 195] = 0.4
+        feats_mid[b + 24 : b + 48, 193] = 0.4
+        feats_mid[b + 24 : b + 48, 195] = 0.7
 
     toks_mid = np.zeros(T, dtype=np.int64)
     for m in range(4):
@@ -1629,9 +1629,9 @@ def test_audio_grounded_don_ka_fidelity_in_polish():
     # 4. Full Hard polish Beat-1 Don anchoring never splits a Beat-1 2220 cluster into mixed 1220
     feats_b1 = np.full((T_h, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats_b1[:, 144:192] = 0.7
-    feats_b1[:, -4] = 0.8
-    feats_b1[:, -3] = 0.45
-    feats_b1[:, -1] = 0.65
+    feats_b1[:, 192] = 0.8
+    feats_b1[:, 193] = 0.45
+    feats_b1[:, 195] = 0.65
     cfg_h = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.0)
     pol_h = _polish_ml_course_tokens(arr_h, "Hard", nm_h, feats_b1, [(8, 23)], cfg_h, bpm=150.0)
     for cl in _find_16th_clusters(pol_h):
@@ -1647,9 +1647,9 @@ def test_reconcile_breaks_bare_single_note_chains_and_enriches_flat_oni():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.65
-    feats[:, -4] = 0.72
-    feats[:, -3] = 0.48
-    feats[:, -1] = 0.58
+    feats[:, 192] = 0.72
+    feats[:, 193] = 0.48
+    feats[:, 195] = 0.58
     gogo_ranges = [(16, 27)]
     cfg = ChartConfig(difficulties=["Easy", "Normal", "Hard", "Oni"], drumroll_sensitivity=0.0)
 
@@ -1724,9 +1724,9 @@ def test_normal_outro_relieves_4bar_and_alternating_loops():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.55
-    feats[:, -4] = 0.70
-    feats[:, -3] = 0.45
-    feats[:, -1] = 0.55
+    feats[:, 192] = 0.70
+    feats[:, 193] = 0.45
+    feats[:, 195] = 0.55
     cfg = ChartConfig(difficulties=["Normal"], drumroll_sensitivity=0.0)
 
     norm_raw = np.zeros(T, dtype=np.int64)
@@ -1774,9 +1774,9 @@ def test_hard_lv7_allows_mixed_16th_combos_and_passes_evaluator():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.68
-    feats[:, -4] = 0.78
-    feats[:, -3] = 0.45
-    feats[:, -1] = 0.60
+    feats[:, 192] = 0.78
+    feats[:, 193] = 0.45
+    feats[:, 195] = 0.60
     gogo = [(16, 27)]
     cfg = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.0)
 
@@ -1871,7 +1871,7 @@ def test_creativity_cli_presets_verse_symmetry_and_hard_mixed_bands():
     T = nm * 48
     rng = np.random.default_rng(99)
     feats = np.zeros((T, AUDIO_FEAT_DIM), dtype=np.float32)
-    feats[:, -4] = 0.8
+    feats[:, 192] = 0.8
     # Identical verse motif on bars 0..3 and 4..7 (non-Go-Go), identical chorus motif on bars 8..11 and 12..15 (Go-Go)
     v_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
     c_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
@@ -1920,7 +1920,7 @@ def test_creativity_cli_presets_verse_symmetry_and_hard_mixed_bands():
     T_h = nm_h * 48
     feats_h = np.full((T_h, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats_h[:, 144:192] = 0.7
-    feats_h[:, -4] = 0.75
+    feats_h[:, 192] = 0.75
     hard_raw = np.zeros(T_h, dtype=np.int64)
     for m in range(nm_h - 1):
         b = m * 48
@@ -1953,9 +1953,9 @@ def test_hard_lv6_creative_balanced_and_post_reconcile_mixed_16th_consistency():
     T = nm * 48
     feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
     feats[:, 144:192] = 0.8
-    feats[:, -4] = 0.78
-    feats[:, -3] = 0.55
-    feats[:, -1] = 0.50
+    feats[:, 192] = 0.78
+    feats[:, 193] = 0.55
+    feats[:, 195] = 0.50
     gogo = [(16, 27)]
 
     # Build Hard (heavily packed with mixed 112/221 clusters!) + Oni so suite reconciliation runs full Hard enrichment & repetition relief
@@ -2267,6 +2267,129 @@ def test_evaluator_monotony_checks_and_audio_synced_preview():
     assert payload[12]["gogo"] is True
     assert payload[0]["sec"] == "INTRO"
     assert payload[25]["sec"] == "OUTRO"
+
+
+def test_v3_demucs_stem_features_and_legacy_checkpoint_compat(tmp_path: Path):
+    """Verify 212-dim Demucs stem features, MultiScaleGoGoHead, focal+dice loss, and v2 196-dim checkpoint loading."""
+    from yt_to_tja.ml import BASE_AUDIO_FEAT_DIM, STEM_FEAT_DIM
+    from yt_to_tja.ml.features import FEAT_SR, MultiScaleMelExtractor
+    from yt_to_tja.ml.train import compute_losses
+
+    assert BASE_AUDIO_FEAT_DIM == 196
+    assert STEM_FEAT_DIM == 16
+    assert AUDIO_FEAT_DIM == 212
+
+    sr = FEAT_SR
+    dur = 6.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+    # Build synthetic 4-stem mix: kick pulses in drums, bassline, bright synth in other, chorus vocals in second half
+    drums = 0.25 * np.sin(2.0 * np.pi * 80.0 * t) * (np.sin(2.0 * np.pi * 2.0 * t) > 0.7).astype(np.float32)
+    bass = 0.18 * np.sin(2.0 * np.pi * 110.0 * t)
+    other = 0.20 * np.sin(2.0 * np.pi * 880.0 * t)
+    vocals = np.where(t >= 3.0, 0.30 * np.sin(2.0 * np.pi * 440.0 * t), 0.0).astype(np.float32)
+    mix = drums + bass + other + vocals
+
+    ext = MultiScaleMelExtractor(device="cpu")
+    feats_no_stems, _ = ext.extract_frame_features(mix, stems=None)
+    feats_with_stems, _ = ext.extract_frame_features(
+        mix,
+        stems={"drums": drums, "bass": bass, "other": other, "vocals": vocals},
+    )
+    assert feats_no_stems.shape[1] == AUDIO_FEAT_DIM
+    assert feats_with_stems.shape == feats_no_stems.shape
+    assert np.all(np.isfinite(feats_with_stems))
+    # Base 0..195 channels must be identical whether stems are provided or not
+    assert np.allclose(feats_no_stems[:, :BASE_AUDIO_FEAT_DIM], feats_with_stems[:, :BASE_AUDIO_FEAT_DIM], atol=1e-5)
+    # Stem channels 196..211 must be strictly zero without stems and non-zero with stems
+    assert np.all(feats_no_stems[:, BASE_AUDIO_FEAT_DIM:] == 0.0)
+    assert float(np.max(np.abs(feats_with_stems[:, BASE_AUDIO_FEAT_DIM:]))) > 0.5
+    # Vocal chorus contrast (col 207) should be clearly higher in the second half (chorus) than first half (silent vocals)
+    mid_f = feats_with_stems.shape[0] // 2
+    assert float(np.mean(feats_with_stems[mid_f + 20 :, 207])) > float(np.mean(feats_with_stems[: mid_f - 20, 207])) + 0.3
+
+    # MultiScaleGoGoHead forward + encode_audio_long + focal+dice loss backward
+    cfg_v3 = ModelConfig(
+        audio_dim=AUDIO_FEAT_DIM,
+        d_model=64,
+        n_heads=4,
+        enc_layers=1,
+        dec_layers=1,
+        ff_dim=128,
+        dropout=0.1,
+        max_train_len=192,
+        gogo_pooling=True,
+        gogo_multiscale=True,
+        gogo_bar_dim=48,
+    )
+    model_v3 = TaikoChartTransformer(cfg_v3)
+    B, T = 2, 192  # 4 measures
+    audio_b = torch.randn(B, T, AUDIO_FEAT_DIM)
+    tib = torch.arange(T).unsqueeze(0).expand(B, -1) % 12
+    bim = (torch.arange(T).unsqueeze(0).expand(B, -1) // 12) % 4
+    mm4 = (torch.arange(T).unsqueeze(0).expand(B, -1) // 48) % 4
+    cont = torch.zeros(B, T, 3)
+    prev = torch.zeros(B, T, dtype=torch.long)
+    targets = torch.zeros(B, T, dtype=torch.long)
+    gogo_tgt = torch.zeros(B, T, dtype=torch.float32)
+    gogo_tgt[:, 96:] = 1.0
+    sample_w = torch.tensor([0.25, 0.5], dtype=torch.float32)
+
+    note_logits, gogo_logits = model_v3(
+        audio_b, tib, bim, mm4, cont, prev,
+        torch.tensor([3, 2]), torch.tensor([8, 6]), torch.tensor([0, 1]),
+    )
+    assert note_logits.shape == (B, T, 10)
+    assert gogo_logits.shape == (B, T)
+    loss, n_loss, g_loss = compute_losses(
+        note_logits, gogo_logits, targets, gogo_tgt,
+        gogo_weight=0.35, gogo_label_smoothing=0.05, gogo_sample_weights=sample_w,
+        gogo_focal_gamma=1.5, gogo_dice_weight=0.35,
+    )
+    assert torch.isfinite(loss) and torch.isfinite(g_loss)
+    loss.backward()
+    assert model_v3.audio_proj.weight.grad is not None
+    assert model_v3.gogo_head.conv7.weight.grad is not None
+
+    # Backward compatibility: legacy 196-dim v2 checkpoint must still run through generate_tja_ml cleanly
+    cfg_v2 = ModelConfig(
+        audio_dim=BASE_AUDIO_FEAT_DIM,
+        d_model=64,
+        n_heads=4,
+        enc_layers=1,
+        dec_layers=1,
+        ff_dim=128,
+        dropout=0.0,
+        max_train_len=96,
+        gogo_pooling=True,
+        gogo_multiscale=False,
+    )
+    model_v2 = TaikoChartTransformer(cfg_v2)
+    ckpt_v2 = tmp_path / "legacy_v2.pt"
+    torch.save({"model_config": cfg_v2.to_dict(), "model_state": model_v2.state_dict()}, ckpt_v2)
+
+    audio_path = tmp_path / "audio_v2.ogg"
+    sf.write(str(audio_path), mix, sr)
+    analysis = AnalysisResult(
+        bpm=120.0,
+        first_beat_sec=0.0,
+        offset_sec=0.0,
+        demo_start_sec=0.0,
+        duration_sec=dur,
+        sample_rate=sr,
+        num_measures=3,
+        subdivisions_per_measure=16,
+        steps=[],
+        demucs_stems={"drums": drums, "bass": bass, "other": other, "vocals": vocals},
+    )
+    tja_text, _ = generate_tja_ml(
+        audio_path=audio_path,
+        metadata=SongMetadata(title="V2 Compat", artist="Test", duration_sec=dur),
+        analysis=analysis,
+        config=ChartConfig(difficulties=["Oni"], stem_mode="fast"),
+        model_path=ckpt_v2,
+    )
+    assert validate_tja(tja_text) == []
+
 
 
 

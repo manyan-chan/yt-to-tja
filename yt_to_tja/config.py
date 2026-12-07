@@ -354,6 +354,8 @@ class AnalysisResult:
     # Which separation backend actually ran ("demucs" or "hpss") and per-measure active layer ("vocals"/"instrumental")
     stem_backend: str = "hpss"
     measure_active_layers: List[str] = field(default_factory=list)
+    # Optional cached Demucs 4-stem mono waveforms at 22050 Hz (reused by ML v3 inference without re-running Demucs)
+    demucs_stems: Optional[Dict[str, object]] = field(default=None, repr=False)
     # Summary feature distributions used for adaptive thresholding
     median_centroid: float = 1500.0
     median_bandwidth: float = 1500.0

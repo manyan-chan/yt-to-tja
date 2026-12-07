@@ -15,8 +15,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import librosa
 import numpy as np
+import soundfile as sf
 
+from yt_to_tja.ml import AUDIO_FEAT_DIM
 from yt_to_tja.ml.features import FEAT_HOP, FEAT_SR, MultiScaleMelExtractor
 from yt_to_tja.ml.tja_parser import (
     EXCLUDE_CATEGORIES,
@@ -75,15 +78,24 @@ def _check_song_alignment(frame_feats: np.ndarray, ref_chart: ParsedChart, durat
     return best_lag, best_score / bg
 
 
-def _load_one(tja_path: Path, extractor: MultiScaleMelExtractor) -> Optional[Tuple[ParsedSong, np.ndarray]]:
+def _load_one(
+    tja_path: Path,
+    songs_dir: Path,
+    load_stereo: bool = True,
+) -> Optional[Tuple[str, ParsedSong, Optional[np.ndarray], int, np.ndarray]]:
     try:
         song = parse_tja_file(tja_path)
         if song is None:
             return None
-        mono = extractor.load_mono_audio(song.audio_path)
-        return song, mono
+        y, sr = sf.read(str(song.audio_path), dtype="float32", always_2d=True)
+        mono = y.mean(axis=1)
+        if sr != FEAT_SR:
+            mono = librosa.resample(mono, orig_sr=sr, target_sr=FEAT_SR, res_type="soxr_lq").astype(np.float32)
+        wav_stereo = y.T.copy() if load_stereo else None
+        tja_rel = tja_path.relative_to(songs_dir).as_posix()
+        return tja_rel, song, wav_stereo, int(sr), mono
     except Exception as exc:
-        print(f"  [WARN] Failed to load {tja_path.name}: {exc}")
+        print(f"  [WARN] Failed to load {tja_path.name}: {exc}", flush=True)
         return None
 
 
@@ -114,10 +126,27 @@ def build_cache(
     limit: Optional[int] = None,
     max_align_lag_ms: float = 35.0,
     min_align_ratio: float = 1.35,
+    use_demucs: bool = True,
+    demucs_batch_size: int = 4,
+    demucs_overlap: float = 0.12,
+    resume: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.time()
     dev = _select_device(device)
     extractor = MultiScaleMelExtractor(device=dev)
+
+    if use_demucs:
+        from yt_to_tja.stems import is_demucs_available, separate_stems_from_stereo
+
+        if not is_demucs_available():
+            print("[build_dataset] WARNING: Demucs not available; falling back to zero-filled stem channels.", flush=True)
+            use_demucs = False
+        else:
+            print(
+                f"[build_dataset] Demucs 4-stem extraction ENABLED "
+                f"(htdemucs, device={dev}, batch_size={demucs_batch_size}, overlap={demucs_overlap:.2f})",
+                flush=True,
+            )
 
     tja_files = sorted(
         p
@@ -127,10 +156,11 @@ def build_cache(
     if limit is not None:
         tja_files = tja_files[:limit]
 
-    print(f"[build_dataset] Discovered {len(tja_files)} standard .tja files in {songs_dir}")
+    print(f"[build_dataset] Discovered {len(tja_files)} standard .tja files in {songs_dir}", flush=True)
 
     songs_out_dir = out_dir / "songs"
     songs_out_dir.mkdir(parents=True, exist_ok=True)
+    meta_jsonl_path = out_dir / "songs_meta.jsonl"
 
     manifest_songs: List[Dict[str, Any]] = []
     manifest_charts: List[Dict[str, Any]] = []
@@ -140,137 +170,248 @@ def build_cache(
     lags: List[float] = []
     skipped = 0
     skipped_misaligned = 0
+    demucs_ok = 0
+    demucs_fail = 0
     total_ticks_saved = 0
     unique_timelines = 0
+    done_rel_paths: set[str] = set()
+
+    if resume and meta_jsonl_path.exists():
+        for line in meta_jsonl_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            tja_rel = rec.get("tja_rel")
+            if not tja_rel:
+                continue
+            if rec.get("status") == "saved":
+                entry = rec["entry"]
+                npz_path = out_dir / entry["npz"]
+                if not npz_path.exists():
+                    continue
+                done_rel_paths.add(tja_rel)
+                manifest_songs.append(entry)
+                lags.append(float(entry.get("align_lag_ms", 0.0)))
+                stats_genre[entry["genre"]] += 1
+                if entry.get("has_demucs"):
+                    demucs_ok += 1
+                else:
+                    demucs_fail += 1
+                total_ticks_saved += int(rec.get("ticks_saved", 0))
+                unique_timelines += int(rec.get("unique_timelines", 0))
+                for cm in entry.get("charts", []):
+                    stats_course[cm["course"]] += 1
+                for k_str, cnt in (rec.get("token_counts") or {}).items():
+                    token_counts[int(k_str)] += int(cnt)
+            elif rec.get("status") == "misaligned":
+                done_rel_paths.add(tja_rel)
+                skipped_misaligned += 1
+            elif rec.get("status") == "skipped":
+                done_rel_paths.add(tja_rel)
+                skipped += 1
+        print(
+            f"[build_dataset] Resumed {len(done_rel_paths)} prior items "
+            f"(saved={len(manifest_songs)}, misaligned={skipped_misaligned}, skipped={skipped})",
+            flush=True,
+        )
+    elif meta_jsonl_path.exists():
+        meta_jsonl_path.unlink()
+
+    remaining_files = [p for p in tja_files if p.relative_to(songs_dir).as_posix() not in done_rel_paths]
+    next_song_id = (max((int(s["song_id"]) for s in manifest_songs), default=-1) + 1)
 
     from collections import deque
 
     def _worker(p: Path):
-        return _load_one(p, extractor)
+        return _load_one(p, songs_dir=songs_dir, load_stereo=use_demucs)
 
-    max_in_flight = max(8, workers * 2)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = deque()
-        it = iter(tja_files)
-        for _ in range(min(max_in_flight, len(tja_files))):
-            pending.append(pool.submit(_worker, next(it)))
+    max_in_flight = max(4, min(workers * 2, 16))
+    log_every = 50 if use_demucs else 250
+    t_loop0 = time.time()
 
-        idx = -1
-        while pending:
-            idx += 1
-            fut = pending.popleft()
-            nxt = next(it, None)
-            if nxt is not None:
-                pending.append(pool.submit(_worker, nxt))
-            res = fut.result()
-            if res is None:
-                skipped += 1
-                continue
-            song, mono = res
+    with meta_jsonl_path.open("a", encoding="utf-8") as meta_fh:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = deque()
+            it = iter(remaining_files)
+            for _ in range(min(max_in_flight, len(remaining_files))):
+                pending.append(pool.submit(_worker, next(it)))
 
-            try:
-                frame_feats, duration_sec = extractor.extract_frame_features(mono)
-            except Exception as exc:
-                print(f"  [WARN] GPU feature extraction failed on {song.title}: {exc}")
-                skipped += 1
-                continue
-
-            if duration_sec < 10.0:
-                skipped += 1
-                continue
-
-            # Pick Oni (or highest course) as alignment reference
-            ref_chart = max(song.charts, key=lambda c: (c.course_id, c.num_notes))
-            best_lag_ms, peak_ratio = _check_song_alignment(frame_feats, ref_chart, duration_sec)
-            if (max_align_lag_ms > 0 and abs(best_lag_ms) > max_align_lag_ms) or (
-                min_align_ratio > 0 and peak_ratio < min_align_ratio
-            ):
-                skipped_misaligned += 1
-                continue
-            lags.append(best_lag_ms)
-
-            # Deduplicate timelines across Easy/Normal/Hard/Oni/Edit within the same song
-            timelines: List[np.ndarray] = []
-            arrays_to_save: Dict[str, np.ndarray] = {}
-            song_charts_meta: List[Dict[str, Any]] = []
-
-            for c_idx, ch in enumerate(song.charts):
-                # Trim ticks that lie > 2s past audio end or < -2s before audio start
-                if len(ch.tokens) < 48:
+            idx = -1
+            while pending:
+                idx += 1
+                fut = pending.popleft()
+                nxt = next(it, None)
+                if nxt is not None:
+                    pending.append(pool.submit(_worker, nxt))
+                res = fut.result()
+                if res is None:
+                    skipped += 1
                     continue
-                audio_idx = -1
-                for t_i, tl in enumerate(timelines):
-                    if _same_timeline(ch.tick_times, tl):
-                        audio_idx = t_i
-                        break
-                if audio_idx < 0:
-                    audio_idx = len(timelines)
-                    timelines.append(ch.tick_times)
-                    sampled = extractor.sample_at_ticks(frame_feats, ch.tick_times)
-                    arrays_to_save[f"audio_{audio_idx}"] = sampled
-                    total_ticks_saved += len(sampled)
-                    unique_timelines += 1
+                tja_rel, song, wav_stereo, orig_sr, mono = res
 
-                arrays_to_save[f"c{c_idx}_tokens"] = ch.tokens
-                arrays_to_save[f"c{c_idx}_gogo"] = ch.gogo
-                arrays_to_save[f"c{c_idx}_tick_bpm"] = ch.tick_bpm.astype(np.float16)
-                arrays_to_save[f"c{c_idx}_tick_in_beat"] = ch.tick_in_beat
-                arrays_to_save[f"c{c_idx}_beat_in_meas"] = ch.beat_in_meas
-                arrays_to_save[f"c{c_idx}_meas_mod4"] = ch.meas_mod4
-                arrays_to_save[f"c{c_idx}_meas_len_ticks"] = ch.meas_len_ticks
-                arrays_to_save[f"c{c_idx}_measure_starts"] = ch.measure_starts
+                # Step 1: fast GPU base Mel/flux extraction (~3ms) for alignment & duration gate
+                try:
+                    base_feats, duration_sec = extractor.extract_frame_features(mono, stems=None)
+                except Exception as exc:
+                    print(f"  [WARN] GPU feature extraction failed on {song.title}: {exc}", flush=True)
+                    skipped += 1
+                    meta_fh.write(json.dumps({"tja_rel": tja_rel, "status": "skipped"}, ensure_ascii=False) + "\n")
+                    continue
 
-                vals, cnts = np.unique(ch.tokens, return_counts=True)
-                for v, cnt in zip(vals.tolist(), cnts.tolist()):
-                    token_counts[int(v)] += int(cnt)
+                if duration_sec < 10.0:
+                    skipped += 1
+                    meta_fh.write(json.dumps({"tja_rel": tja_rel, "status": "skipped"}, ensure_ascii=False) + "\n")
+                    continue
 
-                stats_course[ch.course] += 1
-                song_charts_meta.append({
-                    "chart_idx": c_idx,
-                    "audio_idx": audio_idx,
-                    "course": ch.course,
-                    "course_id": ch.course_id,
-                    "level": ch.level,
-                    "num_ticks": int(len(ch.tokens)),
-                    "num_measures": int(len(ch.measure_starts)),
-                    "num_notes": int(ch.num_notes),
-                    "gogo_frac": round(float(np.mean(ch.gogo)), 4),
-                    "has_branch": bool(ch.has_branch),
-                })
+                # Pick Oni (or highest course) as alignment reference BEFORE running Demucs
+                ref_chart = max(song.charts, key=lambda c: (c.course_id, c.num_notes))
+                best_lag_ms, peak_ratio = _check_song_alignment(base_feats, ref_chart, duration_sec)
+                if (max_align_lag_ms > 0 and abs(best_lag_ms) > max_align_lag_ms) or (
+                    min_align_ratio > 0 and peak_ratio < min_align_ratio
+                ):
+                    skipped_misaligned += 1
+                    meta_fh.write(json.dumps({"tja_rel": tja_rel, "status": "misaligned"}, ensure_ascii=False) + "\n")
+                    continue
 
-            if not song_charts_meta:
-                skipped += 1
-                continue
+                # Step 2: run batched GPU Demucs 4-stem separation on accepted songs only!
+                has_demucs = False
+                if use_demucs and wav_stereo is not None:
+                    stems = separate_stems_from_stereo(
+                        wav_stereo=wav_stereo,
+                        orig_sr=orig_sr,
+                        target_sr=FEAT_SR,
+                        device=dev,
+                        batch_size=demucs_batch_size,
+                        overlap=demucs_overlap,
+                    )
+                    if stems is not None:
+                        try:
+                            frame_feats, duration_sec = extractor.extract_frame_features(mono, stems=stems)
+                            has_demucs = True
+                            demucs_ok += 1
+                        except Exception as exc:
+                            print(f"  [WARN] Stem feature extraction failed on {song.title}: {exc}", flush=True)
+                            frame_feats = base_feats
+                            demucs_fail += 1
+                    else:
+                        frame_feats = base_feats
+                        demucs_fail += 1
+                else:
+                    frame_feats = base_feats
 
-            song_id = len(manifest_songs)
-            npz_rel = f"songs/song_{song_id:05d}.npz"
-            np.savez(out_dir / npz_rel, **arrays_to_save)
+                lags.append(best_lag_ms)
 
-            stats_genre[song.genre] += 1
-            song_entry = {
-                "song_id": song_id,
-                "npz": npz_rel,
-                "title": song.title,
-                "title_key": normalize_title_key(song.title),
-                "genre": song.genre,
-                "genre_id": song.genre_id,
-                "base_bpm": round(float(song.base_bpm), 2),
-                "duration_sec": round(float(duration_sec), 2),
-                "align_lag_ms": round(float(best_lag_ms), 1),
-                "align_ratio": round(float(peak_ratio), 2),
-                "charts": song_charts_meta,
-            }
-            manifest_songs.append(song_entry)
+                # Deduplicate timelines across Easy/Normal/Hard/Oni/Edit within the same song
+                timelines: List[np.ndarray] = []
+                arrays_to_save: Dict[str, np.ndarray] = {}
+                song_charts_meta: List[Dict[str, Any]] = []
+                song_tok_counts = Counter()
+                song_ticks_saved = 0
+                song_unique_tl = 0
 
-            if (idx + 1) % 250 == 0 or (idx + 1) == len(tja_files):
-                elapsed = time.time() - t0
-                rate = (idx + 1) / max(1e-6, elapsed)
-                eta = (len(tja_files) - (idx + 1)) / max(1e-6, rate)
-                print(
-                    f"  [{idx + 1:4d}/{len(tja_files)}] saved={len(manifest_songs)} "
-                    f"charts={sum(stats_course.values())} skipped={skipped} "
-                    f"({rate:.1f} songs/s, ETA {eta:.0f}s)"
+                for c_idx, ch in enumerate(song.charts):
+                    if len(ch.tokens) < 48:
+                        continue
+                    audio_idx = -1
+                    for t_i, tl in enumerate(timelines):
+                        if _same_timeline(ch.tick_times, tl):
+                            audio_idx = t_i
+                            break
+                    if audio_idx < 0:
+                        audio_idx = len(timelines)
+                        timelines.append(ch.tick_times)
+                        sampled = extractor.sample_at_ticks(frame_feats, ch.tick_times)
+                        arrays_to_save[f"audio_{audio_idx}"] = sampled
+                        song_ticks_saved += len(sampled)
+                        song_unique_tl += 1
+
+                    arrays_to_save[f"c{c_idx}_tokens"] = ch.tokens
+                    arrays_to_save[f"c{c_idx}_gogo"] = ch.gogo
+                    arrays_to_save[f"c{c_idx}_tick_bpm"] = ch.tick_bpm.astype(np.float16)
+                    arrays_to_save[f"c{c_idx}_tick_in_beat"] = ch.tick_in_beat
+                    arrays_to_save[f"c{c_idx}_beat_in_meas"] = ch.beat_in_meas
+                    arrays_to_save[f"c{c_idx}_meas_mod4"] = ch.meas_mod4
+                    arrays_to_save[f"c{c_idx}_meas_len_ticks"] = ch.meas_len_ticks
+                    arrays_to_save[f"c{c_idx}_measure_starts"] = ch.measure_starts
+
+                    vals, cnts = np.unique(ch.tokens, return_counts=True)
+                    for v, cnt in zip(vals.tolist(), cnts.tolist()):
+                        token_counts[int(v)] += int(cnt)
+                        song_tok_counts[int(v)] += int(cnt)
+
+                    stats_course[ch.course] += 1
+                    song_charts_meta.append({
+                        "chart_idx": c_idx,
+                        "audio_idx": audio_idx,
+                        "course": ch.course,
+                        "course_id": ch.course_id,
+                        "level": ch.level,
+                        "num_ticks": int(len(ch.tokens)),
+                        "num_measures": int(len(ch.measure_starts)),
+                        "num_notes": int(ch.num_notes),
+                        "gogo_frac": round(float(np.mean(ch.gogo)), 4),
+                        "has_branch": bool(ch.has_branch),
+                    })
+
+                if not song_charts_meta:
+                    skipped += 1
+                    meta_fh.write(json.dumps({"tja_rel": tja_rel, "status": "skipped"}, ensure_ascii=False) + "\n")
+                    continue
+
+                total_ticks_saved += song_ticks_saved
+                unique_timelines += song_unique_tl
+
+                song_id = next_song_id
+                next_song_id += 1
+                npz_rel = f"songs/song_{song_id:05d}.npz"
+                np.savez(out_dir / npz_rel, **arrays_to_save)
+
+                stats_genre[song.genre] += 1
+                song_entry = {
+                    "song_id": song_id,
+                    "npz": npz_rel,
+                    "title": song.title,
+                    "title_key": normalize_title_key(song.title),
+                    "genre": song.genre,
+                    "genre_id": song.genre_id,
+                    "base_bpm": round(float(song.base_bpm), 2),
+                    "duration_sec": round(float(duration_sec), 2),
+                    "align_lag_ms": round(float(best_lag_ms), 1),
+                    "align_ratio": round(float(peak_ratio), 2),
+                    "has_demucs": has_demucs,
+                    "charts": song_charts_meta,
+                }
+                manifest_songs.append(song_entry)
+                meta_fh.write(
+                    json.dumps(
+                        {
+                            "tja_rel": tja_rel,
+                            "status": "saved",
+                            "entry": song_entry,
+                            "ticks_saved": song_ticks_saved,
+                            "unique_timelines": song_unique_tl,
+                            "token_counts": {str(k): int(v) for k, v in song_tok_counts.items()},
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
                 )
+                meta_fh.flush()
+
+                if (idx + 1) % log_every == 0 or (idx + 1) == len(remaining_files):
+                    elapsed = time.time() - t_loop0
+                    rate = (idx + 1) / max(1e-6, elapsed)
+                    eta = (len(remaining_files) - (idx + 1)) / max(1e-6, rate)
+                    print(
+                        f"  [{len(done_rel_paths) + idx + 1:4d}/{len(tja_files)}] saved={len(manifest_songs)} "
+                        f"charts={sum(stats_course.values())} demucs={demucs_ok} misalign={skipped_misaligned} "
+                        f"skipped={skipped} ({rate:.2f} songs/s, ETA {eta / 60.0:.1f} min)",
+                        flush=True,
+                    )
 
     assign_splits(manifest_songs, val_frac=0.05, test_frac=0.05)
 
@@ -293,6 +434,10 @@ def build_cache(
     lags_arr = np.array(lags, dtype=np.float32) if lags else np.zeros(1)
     summary = {
         "songs_dir": str(songs_dir),
+        "audio_feat_dim": AUDIO_FEAT_DIM,
+        "use_demucs": use_demucs,
+        "demucs_songs": demucs_ok,
+        "demucs_failed": demucs_fail,
         "num_songs": len(manifest_songs),
         "num_charts": len(manifest_charts),
         "skipped": skipped,
@@ -351,6 +496,21 @@ def main() -> int:
         default=1.35,
         help="Exclude songs with onset correlation peak ratio below this threshold (0 to disable; default: 1.35).",
     )
+    parser.add_argument(
+        "--no-demucs",
+        dest="use_demucs",
+        action="store_false",
+        default=True,
+        help="Disable Demucs 4-stem extraction (zero-fill stem channels 196..211).",
+    )
+    parser.add_argument("--demucs-batch-size", type=int, default=4, help="GPU chunk batch size for HTDemucs.")
+    parser.add_argument("--demucs-overlap", type=float, default=0.12, help="HTDemucs chunk overlap fraction.")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help="Resume an interrupted dataset cache build using songs_meta.jsonl.",
+    )
     args = parser.parse_args()
 
     build_cache(
@@ -361,6 +521,10 @@ def main() -> int:
         limit=args.limit,
         max_align_lag_ms=args.max_align_lag_ms,
         min_align_ratio=args.min_align_ratio,
+        use_demucs=args.use_demucs,
+        demucs_batch_size=args.demucs_batch_size,
+        demucs_overlap=args.demucs_overlap,
+        resume=args.resume,
     )
     return 0
 

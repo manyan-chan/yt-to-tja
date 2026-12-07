@@ -44,8 +44,10 @@ class ModelConfig:
     dropout: float = 0.10
     max_train_len: int = 1536  # 32 measures of 4/4 (128 beats, ~50s)
     max_rope_len: int = 16384
-    # v2 Go-Go head regularization (defaults False so v1 checkpoints load seamlessly)
+    # v2/v3 Go-Go head regularization & multi-scale temporal pooling (defaults False so v1/v2 checkpoints load seamlessly)
     gogo_pooling: bool = False
+    gogo_multiscale: bool = False
+    gogo_bar_dim: int = 192
     gogo_dropout: float = 0.35
     gogo_pool_size: int = 48
 
@@ -203,6 +205,45 @@ class TransformerBlock(nn.Module):
         return x, new_cache
 
 
+class MultiScaleGoGoHead(nn.Module):
+    """v3 bar-level multi-scale temporal conv + window-contrast chorus / Go-Go classifier head."""
+
+    def __init__(self, d_model: int, bar_dim: int = 192, dropout: float = 0.35) -> None:
+        super().__init__()
+        h = max(32, int(bar_dim))
+        branch_dim = max(16, h // 2)
+        self.in_drop = nn.Dropout(dropout)
+        self.in_proj = nn.Linear(2 * d_model, h)
+        self.in_norm = RMSNorm(h)
+
+        # Multi-scale temporal convolutions across consecutive 48-tick measures:
+        # k=3 sharpens chorus entry/exit boundaries; k=7 & k=15 capture 4..16-bar chorus spans.
+        self.conv3 = nn.Conv1d(h, branch_dim, kernel_size=3, padding=1)
+        self.conv7 = nn.Conv1d(h, branch_dim, kernel_size=7, padding=3)
+        self.conv15 = nn.Conv1d(h, branch_dim, kernel_size=15, padding=7)
+
+        fuse_dim = 2 * h + 3 * branch_dim
+        self.fuse_norm = RMSNorm(fuse_dim)
+        self.out_mlp = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(fuse_dim, h),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(h, 1),
+        )
+
+    def forward(self, bar_feat: torch.Tensor) -> torch.Tensor:
+        # bar_feat: [B, M, 2*D] -> returns [B, M, 1]
+        h = F.silu(self.in_norm(self.in_proj(self.in_drop(bar_feat))))  # [B, M, H]
+        h_rel = h - h.mean(dim=1, keepdim=True)  # song/window-relative chorus lift contrast
+        ht = h.transpose(1, 2)  # [B, H, M]
+        c3 = F.silu(self.conv3(ht)).transpose(1, 2)
+        c7 = F.silu(self.conv7(ht)).transpose(1, 2)
+        c15 = F.silu(self.conv15(ht)).transpose(1, 2)
+        fused = self.fuse_norm(torch.cat([h, h_rel, c3, c7, c15], dim=-1))
+        return self.out_mlp(fused)
+
+
 class TaikoChartTransformer(nn.Module):
     """Hybrid Bidirectional Audio Encoder + 1-to-1 Aligned Causal Chart Decoder."""
 
@@ -233,9 +274,16 @@ class TaikoChartTransformer(nn.Module):
         self.enc_norm = RMSNorm(d)
 
         # Auxiliary song-level Go-Go Time predictor from bidirectional audio encoder
-        if cfg.gogo_pooling:
+        if cfg.gogo_multiscale:
+            # v3: bar-level mean+max pooling + multi-scale temporal convs (3/7/15 bars) + window contrast
+            self.gogo_head: nn.Module = MultiScaleGoGoHead(
+                d_model=d,
+                bar_dim=cfg.gogo_bar_dim,
+                dropout=cfg.gogo_dropout,
+            )
+        elif cfg.gogo_pooling:
             # v2: measure-level mean+max pooling with strong dropout to eliminate tick-level memorization
-            self.gogo_head: nn.Module = nn.Sequential(
+            self.gogo_head = nn.Sequential(
                 nn.Dropout(cfg.gogo_dropout),
                 nn.Linear(2 * d, d // 2),
                 nn.SiLU(),
@@ -319,7 +367,7 @@ class TaikoChartTransformer(nn.Module):
         Note: pooling uses fixed ``gogo_pool_size`` (48-tick) blocks, which aligns cleanly with 4/4
         barlines (including all live inference) but spans barlines on non-4/4 training meters (3/4, 5/4).
         """
-        if not self.cfg.gogo_pooling:
+        if not (self.cfg.gogo_pooling or self.cfg.gogo_multiscale):
             return self.gogo_head(enc_out).squeeze(-1)
 
         B, T, D = enc_out.shape

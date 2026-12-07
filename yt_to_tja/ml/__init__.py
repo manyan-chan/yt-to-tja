@@ -47,4 +47,6 @@ NUM_COURSES = len(COURSE_TO_ID)
 NUM_GENRES = len(GENRE_TO_ID)
 MAX_LEVEL = 10
 
-AUDIO_FEAT_DIM = 196  # 3x48 multi-scale log-Mel + 48 onset flux + 4 band/RMS energy summaries
+BASE_AUDIO_FEAT_DIM = 196  # 3x48 multi-scale log-Mel + 48 onset flux + 4 band/RMS energy summaries (0..195)
+STEM_FEAT_DIM = 16         # 4-stem Demucs (drums/bass/other/vocals) RMS + flux + chorus contrast + percussion/mix cues (196..211)
+AUDIO_FEAT_DIM = BASE_AUDIO_FEAT_DIM + STEM_FEAT_DIM  # 212 total channels (v3); v1/v2 checkpoints slice [:196]

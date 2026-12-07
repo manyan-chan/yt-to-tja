@@ -28,6 +28,7 @@ from yt_to_tja.generator import (
 )
 from yt_to_tja.scoring import enforce_monotonic_course_levels
 from yt_to_tja.ml import (
+    BASE_AUDIO_FEAT_DIM,
     COURSE_TO_ID,
     GENRE_TO_ID,
     TICKS_PER_BEAT,
@@ -40,7 +41,7 @@ from yt_to_tja.ml import (
     TOK_ROLL_END,
     TOK_ROLL_START,
 )
-from yt_to_tja.ml.features import MultiScaleMelExtractor, build_grid_from_analysis
+from yt_to_tja.ml.features import FEAT_SR, MultiScaleMelExtractor, build_grid_from_analysis
 from yt_to_tja.ml.model import ModelConfig, TaikoChartTransformer
 from yt_to_tja.ml.polish import (
     _build_roll_mask,
@@ -757,15 +758,38 @@ def generate_tja_ml(
     tick_times, tick_bpm, tib, bim, mm4, mlen = build_grid_from_analysis(analysis)
     T = len(tick_times)
 
+    # Reuse Demucs 4-stem waveforms cached by analyze_audio() when available so Demucs runs only once.
+    # For v3+ checkpoints (>196 dims) called without cached stems under stem_mode="demucs", separate lazily.
+    stems = getattr(analysis, "demucs_stems", None)
+    needs_stems = int(model.cfg.audio_dim) > BASE_AUDIO_FEAT_DIM
+    if needs_stems and stems is None and getattr(config, "stem_mode", "demucs") == "demucs":
+        try:
+            from yt_to_tja.stems import separate_stems_demucs
+
+            stems = separate_stems_demucs(audio_path, target_sr=FEAT_SR, device=str(device))
+        except Exception as exc:
+            logger.warning("Lazy Demucs separation for ML v3 failed (%s); continuing with zeroed stem channels.", exc)
+            stems = None
+
     extractor = _get_mel_extractor(device)
-    audio_feats_np, _ = extractor.extract_for_ticks(audio_path, tick_times)
+    audio_feats_np, _ = extractor.extract_for_ticks(audio_path, tick_times, stems=stems if needs_stems else None)
+
+    # Align feature channels cleanly with checkpoint audio_dim (supports both legacy 196-dim v1/v2 and 212-dim v3)
+    model_audio_dim = int(model.cfg.audio_dim)
+    if audio_feats_np.shape[1] > model_audio_dim:
+        model_audio_np = audio_feats_np[:, :model_audio_dim]
+    elif audio_feats_np.shape[1] < model_audio_dim:
+        pad = np.zeros((T, model_audio_dim - audio_feats_np.shape[1]), dtype=audio_feats_np.dtype)
+        model_audio_np = np.concatenate([audio_feats_np, pad], axis=1)
+    else:
+        model_audio_np = audio_feats_np
 
     cont_np = np.zeros((T, 3), dtype=np.float32)
     cont_np[:, 0] = np.log2(np.clip(tick_bpm, 40.0, 400.0) / 120.0)
     cont_np[:, 1] = (mlen.astype(np.float32) / 48.0) - 1.0
     cont_np[:, 2] = np.arange(T, dtype=np.float32) / max(1.0, float(T))
 
-    audio_t = torch.from_numpy(audio_feats_np.astype(np.float32)).unsqueeze(0).to(device)
+    audio_t = torch.from_numpy(model_audio_np.astype(np.float32)).unsqueeze(0).to(device)
     tib_t = torch.from_numpy(tib.astype(np.int64)).unsqueeze(0).to(device)
     bim_t = torch.from_numpy(bim.astype(np.int64)).unsqueeze(0).to(device)
     mm4_t = torch.from_numpy(mm4.astype(np.int64)).unsqueeze(0).to(device)
@@ -777,7 +801,7 @@ def generate_tja_ml(
     gogo_probs = torch.sigmoid(gogo_logits.float()).squeeze(0).cpu().numpy()
     bar_rms = np.array(
         [
-            float(np.mean(audio_feats_np[m * ticks_per_meas : (m + 1) * ticks_per_meas, -4]))
+            float(np.mean(audio_feats_np[m * ticks_per_meas : (m + 1) * ticks_per_meas, 192]))
             if (m + 1) * ticks_per_meas <= len(audio_feats_np)
             else 0.0
             for m in range(num_measures)

@@ -562,8 +562,8 @@ def _apply_audio_phrase_symmetry(
     flux_unit = flux_centered / np.maximum(flux_norms, 1e-8)
     flux_corr = flux_unit @ flux_unit.T  # [M, M] Pearson correlation per bar
 
-    low_t = audio_feats_np[:n_ticks, -3].astype(np.float32)
-    high_t = audio_feats_np[:n_ticks, -1].astype(np.float32)
+    low_t = audio_feats_np[:n_ticks, 193].astype(np.float32)
+    high_t = audio_feats_np[:n_ticks, 195].astype(np.float32)
     bright_t = high_t - low_t
     has_timbre = float(np.std(bright_t)) >= 1e-3
     bar_bright = bright_t.reshape(num_measures, n_slots, slot_len).mean(axis=2)
@@ -574,7 +574,7 @@ def _apply_audio_phrase_symmetry(
     bright_unit = bright_centered / np.maximum(bright_norms, 1e-8)
     timbre_corr = bright_unit @ bright_unit.T  # [M, M] Pearson correlation per bar
 
-    rms_t = audio_feats_np[:n_ticks, -4].astype(np.float32)
+    rms_t = audio_feats_np[:n_ticks, 192].astype(np.float32)
     bar_rms = rms_t.reshape(num_measures, ticks_per_meas).mean(axis=1)
     orig = out.copy()  # Read source motifs from immutable pre-pass snapshot (no transitive stamping!)
     roll_mask = _build_roll_mask(orig)
@@ -2152,13 +2152,13 @@ def _polish_ml_course_tokens(
     if T == 0:
         return out
 
-    # Per-tick audio cues from MultiScaleMelExtractor features [T, 196]:
-    # cols 144:192 = positive spectral flux (48 Mel bands), -4 = RMS, -3 = low, -2 = mid, -1 = high
+    # Per-tick audio cues from MultiScaleMelExtractor features [T, 196 or 212]:
+    # cols 144:192 = positive spectral flux (48 Mel bands), 192 = RMS, 193 = low, 194 = mid, 195 = high
     if audio_feats_np is not None and len(audio_feats_np) >= T and audio_feats_np.shape[1] >= 196:
         flux = np.mean(audio_feats_np[:T, 144:192].astype(np.float32), axis=1)
-        rms_t = audio_feats_np[:T, -4].astype(np.float32)
-        low_t = audio_feats_np[:T, -3].astype(np.float32)
-        high_t = audio_feats_np[:T, -1].astype(np.float32)
+        rms_t = audio_feats_np[:T, 192].astype(np.float32)
+        low_t = audio_feats_np[:T, 193].astype(np.float32)
+        high_t = audio_feats_np[:T, 195].astype(np.float32)
     else:
         flux = np.ones(T, dtype=np.float32)
         rms_t = np.ones(T, dtype=np.float32)
@@ -3281,9 +3281,9 @@ def _reconcile_ml_course_suite(
 
     if audio_feats_np is not None and len(audio_feats_np) >= T and audio_feats_np.shape[1] >= 196:
         flux = np.mean(audio_feats_np[:T, 144:192].astype(np.float32), axis=1)
-        rms_t = audio_feats_np[:T, -4].astype(np.float32)
-        low_t = audio_feats_np[:T, -3].astype(np.float32)
-        high_t = audio_feats_np[:T, -1].astype(np.float32)
+        rms_t = audio_feats_np[:T, 192].astype(np.float32)
+        low_t = audio_feats_np[:T, 193].astype(np.float32)
+        high_t = audio_feats_np[:T, 195].astype(np.float32)
     else:
         flux = np.ones(T, dtype=np.float32)
         rms_t = np.ones(T, dtype=np.float32)

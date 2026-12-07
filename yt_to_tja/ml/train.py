@@ -24,6 +24,8 @@ from torch.utils.data import DataLoader, Dataset
 from yt_to_tja.config import ChartConfig, DEFAULT_DIFFICULTY_PRESETS, DIFFICULTY_ORDER
 from yt_to_tja.evaluator import evaluate_tja_namco_quality
 from yt_to_tja.ml import (
+    AUDIO_FEAT_DIM,
+    BASE_AUDIO_FEAT_DIM,
     COURSE_TO_ID,
     GENRE_TO_ID,
     TOK_BIG_DON,
@@ -159,6 +161,7 @@ class NamcoChartDataset(Dataset):
         spec_augment: bool = True,
         prev_tok_corrupt_prob: float = 0.12,
         time_mask_prob: float = 0.40,
+        stem_dropout_prob: float = 0.12,
     ) -> None:
         self.cache_dir = cache_dir
         self.charts = charts
@@ -168,6 +171,7 @@ class NamcoChartDataset(Dataset):
         self.spec_augment = spec_augment
         self.prev_tok_corrupt_prob = prev_tok_corrupt_prob if is_train else 0.0
         self.time_mask_prob = time_mask_prob if is_train else 0.0
+        self.stem_dropout_prob = stem_dropout_prob if is_train else 0.0
         self._lru: Optional[LRUSongCache] = None
         self.unknown_genre_id = GENRE_TO_ID["Unknown"]
 
@@ -239,19 +243,33 @@ class NamcoChartDataset(Dataset):
             # Small Gaussian noise
             if random.random() < 0.5:
                 audio_out[:valid_len, :192] += np.random.normal(0.0, 0.04, size=(valid_len, 192)).astype(np.float32)
+            # Demucs stem channel augmentation + random stem dropout so --stem-mode fast stays well-calibrated
+            if audio_out.shape[1] > BASE_AUDIO_FEAT_DIM:
+                if self.stem_dropout_prob > 0.0 and random.random() < self.stem_dropout_prob:
+                    audio_out[:valid_len, BASE_AUDIO_FEAT_DIM:] = 0.0
+                else:
+                    s_gain = random.uniform(0.94, 1.06)
+                    audio_out[:valid_len, BASE_AUDIO_FEAT_DIM:] *= s_gain
+                    if random.random() < 0.4:
+                        s_dim = audio_out.shape[1] - BASE_AUDIO_FEAT_DIM
+                        audio_out[:valid_len, BASE_AUDIO_FEAT_DIM:] += np.random.normal(
+                            0.0, 0.03, size=(valid_len, s_dim)
+                        ).astype(np.float32)
             # Light frequency-band masking across the 48 Mel bins (applied consistently across scales)
             if random.random() < 0.35:
                 f_w = random.randint(2, 6)
                 f0 = random.randint(0, 48 - f_w)
                 for scale_off in (0, 48, 96, 144):
                     audio_out[:valid_len, scale_off + f0 : scale_off + f0 + f_w] = 0.0
-            # SpecAugment time-masking (1-2 short spans of 0.25..1.0 bar)
+            # SpecAugment time-masking (1-2 short spans of 0.25..1.0 bar across Mel + stem channels)
             if self.time_mask_prob > 0.0 and valid_len >= 96 and random.random() < self.time_mask_prob:
                 n_masks = random.randint(1, 2)
                 for _ in range(n_masks):
                     t_w = random.randint(12, min(48, valid_len // 4))
                     t0 = random.randint(0, valid_len - t_w)
                     audio_out[t0 : t0 + t_w, :192] = 0.0
+                    if audio_out.shape[1] > BASE_AUDIO_FEAT_DIM:
+                        audio_out[t0 : t0 + t_w, BASE_AUDIO_FEAT_DIM:] = 0.0
 
         target_toks = np.full(L, -100, dtype=np.int64)
         target_toks[:valid_len] = tokens[start:end].astype(np.int64)
@@ -323,6 +341,8 @@ def compute_losses(
     gogo_weight: float = 0.25,
     gogo_label_smoothing: float = 0.0,
     gogo_sample_weights: Optional[torch.Tensor] = None,
+    gogo_focal_gamma: float = 0.0,
+    gogo_dice_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Unweighted cross-entropy keeps output probabilities calibrated for sampling!
     note_loss = F.cross_entropy(
@@ -333,28 +353,48 @@ def compute_losses(
 
     gogo_valid = gogo_targets >= 0.0
     if gogo_valid.any():
-        targets = gogo_targets
+        targets_raw = gogo_targets.clamp(0.0, 1.0)
+        targets = targets_raw
         if gogo_label_smoothing > 0.0:
             eps = float(gogo_label_smoothing)
-            targets = targets * (1.0 - eps) + 0.5 * eps
+            targets = targets_raw * (1.0 - eps) + 0.5 * eps
 
+        per_tick = F.binary_cross_entropy_with_logits(
+            gogo_logits,
+            targets,
+            reduction="none",
+        )
+        if gogo_focal_gamma > 0.0:
+            probs_det = torch.sigmoid(gogo_logits.float()).detach()
+            y_bin = (targets_raw > 0.5).float()
+            pt = probs_det * y_bin + (1.0 - probs_det) * (1.0 - y_bin)
+            focal_mod = (1.0 - pt).clamp_min(1e-4).pow(float(gogo_focal_gamma))
+            per_tick = per_tick * focal_mod.to(per_tick.dtype)
+
+        valid_f = gogo_valid.to(per_tick.dtype)
         if gogo_sample_weights is not None:
-            per_tick = F.binary_cross_entropy_with_logits(
-                gogo_logits,
-                targets.clamp(0.0, 1.0),
-                reduction="none",
-            )
-            valid_f = gogo_valid.to(per_tick.dtype)
             per_sample_den = valid_f.sum(dim=1).clamp_min(1.0)
             per_sample_bce = (per_tick * valid_f).sum(dim=1) / per_sample_den
             has_valid = (valid_f.sum(dim=1) > 0).to(per_tick.dtype)
             # Weight by 1 / num_courses_in_song (scales each song to 1x contribution per epoch)
-            gogo_loss = (per_sample_bce * gogo_sample_weights.to(per_tick.dtype) * has_valid).sum() / has_valid.sum().clamp_min(1.0)
+            bce_loss = (per_sample_bce * gogo_sample_weights.to(per_tick.dtype) * has_valid).sum() / has_valid.sum().clamp_min(1.0)
         else:
-            gogo_loss = F.binary_cross_entropy_with_logits(
-                gogo_logits[gogo_valid],
-                targets[gogo_valid],
-            )
+            bce_loss = (per_tick * valid_f).sum() / valid_f.sum().clamp_min(1.0)
+
+        dice_w = float(gogo_dice_weight)
+        if dice_w > 0.0:
+            probs = torch.sigmoid(gogo_logits.float())
+            y_bin = (targets_raw > 0.5).float()
+            if gogo_sample_weights is not None:
+                w_tick = valid_f.float() * gogo_sample_weights.float()[:, None]
+            else:
+                w_tick = valid_f.float()
+            inter = (probs * y_bin * w_tick).sum()
+            denom = ((probs + y_bin) * w_tick).sum()
+            dice_loss = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
+            gogo_loss = (1.0 - dice_w) * bce_loss + dice_w * dice_loss.to(bce_loss.dtype)
+        else:
+            gogo_loss = bce_loss
     else:
         gogo_loss = torch.zeros((), device=note_logits.device)
 
@@ -536,7 +576,7 @@ def evaluate_autoregressive_namco(
 
         gogo_probs = torch.sigmoid(gogo_logits.float()).squeeze(0).cpu().numpy()
         bar_rms = np.array(
-            [float(np.mean(audio_np[m * ticks_per_meas : (m + 1) * ticks_per_meas, -4])) for m in range(num_measures)],
+            [float(np.mean(audio_np[m * ticks_per_meas : (m + 1) * ticks_per_meas, 192])) for m in range(num_measures)],
             dtype=np.float32,
         )
         gogo_ranges = _gogo_probs_to_ranges(gogo_probs, num_measures, ticks_per_meas, bar_rms=bar_rms)
@@ -686,7 +726,20 @@ def train(args: argparse.Namespace) -> None:
         f"val={len(val_charts)}, test={len(test_charts)}"
     )
 
+    # Auto-detect feature dimension from cache (supports both legacy 196-dim and v3 212-dim Demucs caches)
+    detected_audio_dim = int(manifest.get("summary", {}).get("audio_feat_dim", 0))
+    if detected_audio_dim <= 0 and train_charts:
+        sample_npz = args.cache_dir / train_charts[0]["npz"]
+        if sample_npz.exists():
+            with np.load(sample_npz) as sd:
+                a0 = sd.get(f"audio_{train_charts[0]['audio_idx']}")
+                if a0 is not None and a0.ndim == 2:
+                    detected_audio_dim = int(a0.shape[1])
+    if detected_audio_dim <= 0:
+        detected_audio_dim = AUDIO_FEAT_DIM
+
     cfg = ModelConfig(
+        audio_dim=detected_audio_dim,
         d_model=args.d_model,
         n_heads=args.n_heads,
         enc_layers=args.enc_layers,
@@ -695,14 +748,17 @@ def train(args: argparse.Namespace) -> None:
         dropout=args.dropout,
         max_train_len=args.seq_len,
         gogo_pooling=args.gogo_pooling,
+        gogo_multiscale=args.gogo_multiscale,
+        gogo_bar_dim=args.gogo_bar_dim,
         gogo_dropout=args.gogo_dropout,
     )
     model = TaikoChartTransformer(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
         f"[train] TaikoChartTransformer parameters: {n_params / 1e6:.2f}M "
-        f"(gogo_pooling={cfg.gogo_pooling}, gogo_dropout={cfg.gogo_dropout}, "
-        f"prev_corrupt={args.prev_tok_corrupt_prob}, gogo_smooth={args.gogo_label_smoothing})"
+        f"(audio_dim={cfg.audio_dim}, gogo_multiscale={cfg.gogo_multiscale}, gogo_pooling={cfg.gogo_pooling}, "
+        f"gogo_dropout={cfg.gogo_dropout}, focal_gamma={args.gogo_focal_gamma}, dice_w={args.gogo_dice_weight}, "
+        f"stem_drop={args.stem_dropout_prob}, prev_corrupt={args.prev_tok_corrupt_prob})"
     )
 
     train_ds = NamcoChartDataset(
@@ -712,6 +768,7 @@ def train(args: argparse.Namespace) -> None:
         is_train=True,
         prev_tok_corrupt_prob=args.prev_tok_corrupt_prob,
         time_mask_prob=args.time_mask_prob,
+        stem_dropout_prob=args.stem_dropout_prob,
     )
     val_ds = NamcoChartDataset(args.cache_dir, val_charts, seq_len=args.seq_len, is_train=False)
 
@@ -822,8 +879,11 @@ def train(args: argparse.Namespace) -> None:
                     gogo_logits,
                     target_toks,
                     gogo,
+                    gogo_weight=args.gogo_weight,
                     gogo_label_smoothing=args.gogo_label_smoothing,
                     gogo_sample_weights=gogo_w,
+                    gogo_focal_gamma=args.gogo_focal_gamma,
+                    gogo_dice_weight=args.gogo_dice_weight,
                 )
 
             loss.backward()
@@ -849,8 +909,10 @@ def train(args: argparse.Namespace) -> None:
         tr_gogo_w_mean = tr_gogo_w_sum / max(1, n_steps)
         tr_gogo = tr_gogo_weighted / max(1e-6, tr_gogo_w_mean)
 
-        # Select best checkpoint prioritizing val_note while guarding against Go-Go drift
-        val_select = val_metrics["note_loss"] + args.val_gogo_select_weight * val_metrics["gogo_loss"]
+        # Select best checkpoint prioritizing val_note while rewarding calibrated high-F1 Go-Go
+        val_select = val_metrics["note_loss"] + args.val_gogo_select_weight * (
+            0.5 * val_metrics["gogo_loss"] + 0.5 * (1.0 - val_metrics["gogo_f1"])
+        )
         is_best = val_select < best_val_score
         if is_best:
             best_val_score = val_select
@@ -1006,11 +1068,17 @@ def main() -> int:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path, default=None)
-    # v2 ML training improvements
+    # v2/v3 ML training improvements
     parser.add_argument("--no-gogo-pooling", dest="gogo_pooling", action="store_false", default=True)
+    parser.add_argument("--no-gogo-multiscale", dest="gogo_multiscale", action="store_false", default=True)
+    parser.add_argument("--gogo-bar-dim", type=int, default=192)
     parser.add_argument("--gogo-dropout", type=float, default=0.35)
+    parser.add_argument("--gogo-weight", type=float, default=0.35)
+    parser.add_argument("--gogo-focal-gamma", type=float, default=1.5)
+    parser.add_argument("--gogo-dice-weight", type=float, default=0.35)
     parser.add_argument("--gogo-label-smoothing", type=float, default=0.05)
-    parser.add_argument("--val-gogo-select-weight", type=float, default=0.05)
+    parser.add_argument("--val-gogo-select-weight", type=float, default=0.06)
+    parser.add_argument("--stem-dropout-prob", type=float, default=0.12)
     parser.add_argument("--prev-tok-corrupt-prob", type=float, default=0.12)
     parser.add_argument("--time-mask-prob", type=float, default=0.40)
     parser.add_argument("--max-align-lag-ms", type=float, default=35.0)
