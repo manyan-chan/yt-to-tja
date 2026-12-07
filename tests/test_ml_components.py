@@ -1715,6 +1715,407 @@ def test_reconcile_breaks_bare_single_note_chains_and_enriches_flat_oni():
     assert by_name["Oni Max Flat Quarter-Note Bar Streak"].passed
 
 
+def test_normal_outro_relieves_4bar_and_alternating_loops():
+    """Verify Normal breaks alternating every-2nd-bar (02020202) and 4-bar outro loops."""
+    from yt_to_tja.ml.polish import _polish_ml_course_tokens
+    from yt_to_tja.ml.tja_parser import compress_measure_tokens
+
+    nm = 36
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, 144:192] = 0.55
+    feats[:, -4] = 0.70
+    feats[:, -3] = 0.45
+    feats[:, -1] = 0.55
+    cfg = ChartConfig(difficulties=["Normal"], drumroll_sensitivity=0.0)
+
+    norm_raw = np.zeros(T, dtype=np.int64)
+    # Verse bars 0..18: varied quarter/8th patterns
+    for m in range(19):
+        b = m * 48
+        norm_raw[b] = TOK_DON
+        norm_raw[b + 12] = TOK_DON if (m % 2 == 0) else TOK_KA
+        norm_raw[b + 24] = TOK_KA
+        if m % 3 == 0:
+            norm_raw[b + 36] = TOK_DON
+    # Outro bars 19..34: 4-bar / alternating loop like 10202202, 02020202, 10220202, 02020202
+    for idx, m in enumerate(range(19, 35)):
+        b = m * 48
+        if idx % 2 == 1:
+            for off in (6, 18, 30, 42):
+                norm_raw[b + off] = TOK_KA
+        elif idx % 4 == 0:
+            norm_raw[b + 0] = TOK_DON
+            norm_raw[b + 12] = TOK_KA
+            norm_raw[b + 24] = TOK_KA
+            norm_raw[b + 30] = TOK_KA
+            norm_raw[b + 42] = TOK_KA
+        else:
+            norm_raw[b + 0] = TOK_DON
+            norm_raw[b + 12] = TOK_KA
+            norm_raw[b + 18] = TOK_KA
+            norm_raw[b + 30] = TOK_KA
+            norm_raw[b + 42] = TOK_KA
+    norm_raw[35 * 48] = TOK_BIG_DON
+
+    pol = _polish_ml_course_tokens(norm_raw, "Normal", nm, feats, [(8, 15)], cfg, bpm=184.0)
+    outro_bars = [compress_measure_tokens(pol[m * 48 : (m + 1) * 48]) for m in range(19, 35)]
+    assert outro_bars.count("02020202") <= 3, f"Normal outro kept repeating 02020202: {outro_bars}"
+    assert len(set(outro_bars)) >= 5, f"Normal outro lacked bar diversity: {outro_bars}"
+
+
+def test_hard_lv7_allows_mixed_16th_combos_and_passes_evaluator():
+    """Verify Hard Lv 7+ preserves/generates 112/221/121 16th combos while keeping len<=3 and passing rubric."""
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+    from yt_to_tja.ml.polish import _find_16th_clusters, _polish_ml_course_tokens
+    from yt_to_tja.ml.tja_parser import compress_measure_tokens
+
+    nm = 40
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, 144:192] = 0.68
+    feats[:, -4] = 0.78
+    feats[:, -3] = 0.45
+    feats[:, -1] = 0.60
+    gogo = [(16, 27)]
+    cfg = ChartConfig(difficulties=["Hard"], drumroll_sensitivity=0.0)
+
+    hard_raw = np.zeros(T, dtype=np.int64)
+    for m in range(nm - 1):
+        b = m * 48
+        hard_raw[b] = TOK_DON
+        hard_raw[b + 12] = TOK_KA
+        if m % 2 == 0:
+            # 112 / 221 / 111 3-note 16th clusters
+            hard_raw[b + 24] = TOK_DON
+            hard_raw[b + 27] = TOK_DON
+            hard_raw[b + 30] = TOK_KA if (m % 4 == 0) else TOK_DON
+        else:
+            hard_raw[b + 24] = TOK_KA
+            hard_raw[b + 36] = TOK_DON
+    hard_raw[(nm - 1) * 48] = TOK_BIG_DON
+
+    pol = _polish_ml_course_tokens(hard_raw, "Hard", nm, feats, gogo, cfg, bpm=184.0, course_level=7)
+    cls = _find_16th_clusters(pol)
+    assert cls
+    assert all(len(cl) <= 3 for cl in cls)
+    mixed_cnt = sum(1 for cl in cls if len({0 if pol[t] in (TOK_DON, TOK_BIG_DON) else 1 for t in cl}) > 1)
+    assert mixed_cnt >= 2, f"Expected mixed 112/221/121 16th combos on Hard Lv 7, got {mixed_cnt}"
+
+    lines = [
+        "TITLE:Hard Lv7 Mixed Test",
+        "SUBTITLE:--Tester",
+        "BPM:184.00",
+        "WAVE:audio.ogg",
+        "OFFSET:0.000",
+        "DEMOSTART:10.00",
+        "GENRE:Variety",
+        "SCOREMODE:2",
+        "",
+        "COURSE:Hard",
+        "LEVEL:7",
+        "BALLOON:",
+        "SCOREINIT:470,1480",
+        "SCOREDIFF:120",
+        "",
+        "#START",
+    ]
+    in_gg = False
+    gg_set = set(range(16, 28))
+    for m in range(nm):
+        if (m in gg_set) and not in_gg:
+            lines.append("#GOGOSTART")
+            in_gg = True
+        elif (m not in gg_set) and in_gg:
+            lines.append("#GOGOEND")
+            in_gg = False
+        lines.append(compress_measure_tokens(pol[m * 48 : (m + 1) * 48]) + ",")
+    if in_gg:
+        lines.append("#GOGOEND")
+    lines.extend(["#END", ""])
+    tja = "\n".join(lines)
+
+    assert validate_tja(tja) == []
+    rep = evaluate_tja_namco_quality(tja)
+    by_name = {c.name: c for c in rep.checks}
+    assert by_name["Hard Single-Color 16th Discipline"].passed, by_name["Hard Single-Color 16th Discipline"]
+
+
+def test_creativity_cli_presets_verse_symmetry_and_hard_mixed_bands():
+    import main as cli_main
+    from yt_to_tja.config import get_creativity_profile
+    from yt_to_tja.ml.polish import _apply_audio_phrase_symmetry, _find_16th_clusters
+
+    # 1. CLI --creativity defaults to Balanced with ml_temperature=None (preset controlled), explicit override works
+    parser = cli_main.build_parser()
+    a_def = parser.parse_args(["--input", "song.ogg"])
+    assert a_def.creativity == "Balanced"
+    assert a_def.ml_temperature is None
+    a_cre = parser.parse_args(["--input", "song.ogg", "--creativity", "Creative"])
+    assert a_cre.creativity == "Creative"
+    assert a_cre.ml_temperature is None
+    a_ovr = parser.parse_args(["--input", "song.ogg", "--creativity", "Safe", "--ml-temperature", "0.65"])
+    assert a_ovr.creativity == "Safe"
+    assert abs(a_ovr.ml_temperature - 0.65) < 1e-6
+
+    p_safe = get_creativity_profile("Safe")
+    p_bal = get_creativity_profile("Balanced")
+    p_cre = get_creativity_profile("Creative")
+    assert p_safe.ml_temperature == 0.78 and p_safe.ml_top_p == 0.88
+    assert p_bal.ml_temperature == 0.95 and p_bal.ml_top_p == 0.92
+    assert p_cre.ml_temperature == 1.08 and p_cre.ml_top_p == 0.95
+
+    # 2. _apply_audio_phrase_symmetry preserves Go-Go chorus hooks across all modes,
+    #    while Balanced skips verbatim color stamping in verses and Creative disables verse copying!
+    nm = 24
+    T = nm * 48
+    rng = np.random.default_rng(99)
+    feats = np.zeros((T, AUDIO_FEAT_DIM), dtype=np.float32)
+    feats[:, -4] = 0.8
+    # Identical verse motif on bars 0..3 and 4..7 (non-Go-Go), identical chorus motif on bars 8..11 and 12..15 (Go-Go)
+    v_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    c_mel = rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    feats[0 : 4 * 48, :48] = v_mel
+    feats[4 * 48 : 8 * 48, :48] = v_mel + 0.01 * rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    feats[8 * 48 : 12 * 48, :48] = c_mel
+    feats[12 * 48 : 16 * 48, :48] = c_mel + 0.01 * rng.standard_normal((4 * 48, 48)).astype(np.float32)
+    feats[16 * 48 :, :48] = rng.standard_normal((8 * 48, 48)).astype(np.float32)
+    gogo = [(8, 15)]
+
+    base_toks = np.zeros(T, dtype=np.int64)
+    # Verse 1 (bars 0..2): Don on beats 1,2,3; Verse 2 (bars 4..6): Ka on beats 1,3 (missing beat 2)
+    for m in range(3):
+        b = m * 48
+        base_toks[b + 0], base_toks[b + 12], base_toks[b + 24] = TOK_DON, TOK_DON, TOK_DON
+    for m in range(4, 7):
+        b = m * 48
+        base_toks[b + 0], base_toks[b + 24] = TOK_KA, TOK_KA
+    # Chorus 1 (bars 8..10): Don on beats 1,2,3; Chorus 2 (bars 12..14): Ka on beats 1,2,3
+    for m in range(8, 11):
+        b = m * 48
+        base_toks[b + 0], base_toks[b + 12], base_toks[b + 24] = TOK_DON, TOK_DON, TOK_DON
+    for m in range(12, 15):
+        b = m * 48
+        base_toks[b + 0], base_toks[b + 12], base_toks[b + 24] = TOK_KA, TOK_KA, TOK_KA
+
+    t_safe = base_toks.copy()
+    _apply_audio_phrase_symmetry(t_safe, "Hard", nm, feats, gogo, ticks_per_meas=48, creativity="Safe")
+    assert t_safe[4 * 48 + 0] == TOK_DON  # Safe copied verbatim color in verse
+    assert t_safe[12 * 48 + 0] == TOK_DON  # Safe copied chorus hook
+
+    t_bal = base_toks.copy()
+    _apply_audio_phrase_symmetry(t_bal, "Hard", nm, feats, gogo, ticks_per_meas=48, creativity="Balanced")
+    assert t_bal[4 * 48 + 0] == TOK_KA     # Balanced preserved verse Ka color!
+    assert t_bal[4 * 48 + 12] != TOK_EMPTY  # Balanced copied verse rhythm skeleton
+    assert t_bal[12 * 48 + 0] == TOK_DON   # Balanced preserved full-color Go-Go chorus hook
+
+    t_cre = base_toks.copy()
+    _apply_audio_phrase_symmetry(t_cre, "Hard", nm, feats, gogo, ticks_per_meas=48, creativity="Creative")
+    assert t_cre[4 * 48 + 0] == TOK_KA     # Creative did not copy verse
+    assert t_cre[4 * 48 + 12] == TOK_EMPTY  # Creative skipped cross-verse copying completely
+    assert t_cre[12 * 48 + 0] == TOK_DON   # Creative STILL preserved Go-Go chorus hook!
+
+    # 3. Hard Lv 6 stays single-color in Balanced, but unlocks ~25-35% mixed 16ths in Creative
+    nm_h = 40
+    T_h = nm_h * 48
+    feats_h = np.full((T_h, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats_h[:, 144:192] = 0.7
+    feats_h[:, -4] = 0.75
+    hard_raw = np.zeros(T_h, dtype=np.int64)
+    for m in range(nm_h - 1):
+        b = m * 48
+        hard_raw[b] = TOK_DON
+        hard_raw[b + 12] = TOK_KA
+        if m % 2 == 0:
+            hard_raw[b + 24], hard_raw[b + 27], hard_raw[b + 30] = TOK_DON, TOK_DON, TOK_DON
+        else:
+            hard_raw[b + 24], hard_raw[b + 36] = TOK_KA, TOK_DON
+    hard_raw[(nm_h - 1) * 48] = TOK_BIG_DON
+
+    pol_bal6 = _polish_ml_course_tokens(hard_raw, "Hard", nm_h, feats_h, [(16, 27)], ChartConfig(creativity="Balanced", drumroll_sensitivity=0.0), course_level=6)
+    cls_bal6 = _find_16th_clusters(pol_bal6)
+    assert all(len({0 if pol_bal6[t] in (TOK_DON, TOK_BIG_DON) else 1 for t in cl}) == 1 for cl in cls_bal6)
+
+    pol_cre6 = _polish_ml_course_tokens(hard_raw, "Hard", nm_h, feats_h, [(16, 27)], ChartConfig(creativity="Creative", drumroll_sensitivity=0.0), course_level=6)
+    cls_cre6 = _find_16th_clusters(pol_cre6)
+    mixed_cre6 = sum(1 for cl in cls_cre6 if len({0 if pol_cre6[t] in (TOK_DON, TOK_BIG_DON) else 1 for t in cl}) > 1)
+    assert mixed_cre6 >= 3, f"Expected Creative Hard Lv6 to unlock mixed 16th combos, got {mixed_cre6}/{len(cls_cre6)}"
+
+
+def test_gogo_coverage_fusion_recovers_missed_chorus_and_respects_ceiling():
+    from yt_to_tja.ml.inference import _fuse_gogo_ranges
+
+    nm = 85
+    probs = np.full(nm * 48, 0.15, dtype=np.float32)
+    # ML only caught a single 8-bar span (9.4% share, like Price - Persona 5), missing Chorus 1!
+    probs[56 * 48 : 64 * 48] = 0.85
+    probs[20 * 48 : 32 * 48] = 0.34  # Sub-threshold ML activity on Chorus 1
+    energies = [0.45] * nm
+    for m in range(20, 32):
+        energies[m] = 0.88  # Chorus 1 audio peak
+    for m in range(56, 68):
+        energies[m] = 0.92  # Chorus 2 audio peak
+
+    fused = _fuse_gogo_ranges(
+        ml_ranges=[(56, 63)],
+        audio_ranges=[(20, 31), (56, 67)],
+        num_measures=nm,
+        gogo_probs=probs,
+        measure_energies=energies,
+        bpm=130.0,
+    )
+    total_bars = sum(e - s + 1 for s, e in fused)
+    share = total_bars / float(nm)
+    assert len(fused) == 2, f"Expected both Chorus 1 & Chorus 2 fused, got {fused}"
+    assert fused[0] == (20, 31)
+    assert fused[1] == (56, 67)
+    assert 0.18 <= share <= 0.52, f"Expected fused share in [18%, 52%], got {share:.1%}"
+
+    # Verify upper <=52% ceiling is strictly respected even if audio_ranges cover 80% of the song
+    fused_capped = _fuse_gogo_ranges(
+        ml_ranges=[(4, 11)],
+        audio_ranges=[(16, 47), (52, 79)],
+        num_measures=nm,
+        gogo_probs=probs,
+        measure_energies=[0.90] * nm,
+        bpm=130.0,
+    )
+    capped_bars = sum(e - s + 1 for s, e in fused_capped)
+    assert capped_bars <= int(0.52 * nm), f"Exceeded 52% Go-Go ceiling: {capped_bars}/{nm}"
+
+
+def test_ffmpeg_auto_discovery_probes_env_and_windows_fallback_dirs(tmp_path: Path, monkeypatch):
+    import os
+    import shutil
+    from yt_to_tja.utils import _discover_ffmpeg_binary, check_ffmpeg
+
+    fake_dir = tmp_path / "ShareX"
+    fake_dir.mkdir()
+    exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    probe_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
+    fake_ffmpeg = fake_dir / exe_name
+    fake_ffprobe = fake_dir / probe_name
+    fake_ffmpeg.write_bytes(b"stub")
+    fake_ffprobe.write_bytes(b"stub")
+
+    # 1. Explicit FFMPEG_PATH override finds binary and prepends its parent to PATH cleanly (without duplicates)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("FFMPEG_PATH", str(fake_ffmpeg))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    found = check_ffmpeg(require_ffprobe=True)
+    assert Path(found) == fake_ffmpeg
+    path_parts = [p for p in os.environ["PATH"].split(os.pathsep) if p]
+    assert path_parts[0] == str(fake_dir)
+    # Second call must not duplicate the entry
+    check_ffmpeg(require_ffprobe=True)
+    assert os.environ["PATH"].split(os.pathsep).count(str(fake_dir)) == 1
+
+    # 2. Fallback directory discovery (simulating WinGet Packages nested tree)
+    winget_root = tmp_path / "WinGet" / "Packages"
+    nested_bin = winget_root / "Gyan.FFmpeg_1" / "ffmpeg-7.0" / "bin"
+    nested_bin.mkdir(parents=True)
+    nested_ff = nested_bin / exe_name
+    nested_ff.write_bytes(b"stub")
+
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delenv("FFMPEG_PATH", raising=False)
+    found_nested = _discover_ffmpeg_binary("ffmpeg", extra_dirs=[winget_root])
+    assert found_nested == nested_ff
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(nested_bin)
+
+
+def test_evaluator_monotony_checks_and_audio_synced_preview():
+    import json
+    import re
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+    from yt_to_tja.ml.polish import _relieve_bar_repetition
+    from yt_to_tja.visualizer import TAIKO_PREVIEW_SYNC_JS, render_tja_preview_html
+
+    # 1. Craft a Normal chart with a stuck mid-song + outro alternating-anchor loop -> evaluator MUST flag it!
+    stuck_lines = [
+        "TITLE:Stuck Loop Test",
+        "SUBTITLE:--Tester",
+        "BPM:150.00",
+        "WAVE:audio.ogg",
+        "OFFSET:-1.500",
+        "DEMOSTART:10.00",
+        "GENRE:Pop",
+        "SCOREMODE:2",
+        "",
+        "COURSE:Normal",
+        "LEVEL:5",
+        "BALLOON:",
+        "SCOREINIT:650,1800",
+        "SCOREDIFF:150",
+        "",
+        "#START",
+    ]
+    for m in range(32):
+        if m == 12:
+            stuck_lines.append("#GOGOSTART")
+        if m == 20:
+            stuck_lines.append("#GOGOEND")
+        if m == 31:
+            stuck_lines.append("3000,")
+        elif m >= 20:
+            # Stuck identical outro loop (11 bars of 1020)
+            stuck_lines.append("1020,")
+        else:
+            # Stuck alternating-anchor mid-song verse loop (X every even bar)
+            stuck_lines.append("10102000," if (m % 2 == 0) else ("10201000," if (m % 4 == 1) else "10202000,"))
+    stuck_lines.extend(["#END", ""])
+    stuck_tja = "\n".join(stuck_lines)
+
+    rep = evaluate_tja_namco_quality(stuck_tja)
+    nm_m = rep.courses["Normal"]
+    assert nm_m.max_outro_repeat_run >= 8
+    assert nm_m.alternating_anchor_loop_len >= 5
+    assert nm_m.unique_bar_ratio_outro < 0.25
+    by_name = {c.name: c for c in rep.checks}
+    assert "Normal Anti-Monotony & Outro Variety" in by_name
+    assert not by_name["Normal Anti-Monotony & Outro Variety"].passed
+
+    # 2. Verify _relieve_bar_repetition breaks mid-song verse alternating-anchor loops on Hard too
+    nm_h = 32
+    T_h = nm_h * 48
+    hard_loop = np.zeros(T_h, dtype=np.int64)
+    for m in range(nm_h - 1):
+        b = m * 48
+        if m % 2 == 0:
+            hard_loop[b], hard_loop[b + 12], hard_loop[b + 24], hard_loop[b + 36] = TOK_DON, TOK_DON, TOK_KA, TOK_DON
+        else:
+            hard_loop[b], hard_loop[b + 12], hard_loop[b + 24] = TOK_DON, TOK_KA, TOK_KA
+    hard_loop[(nm_h - 1) * 48] = TOK_BIG_DON
+    flux = np.full(T_h, 0.6, dtype=np.float32)
+    low_t = np.full(T_h, 0.5, dtype=np.float32)
+    high_t = np.full(T_h, 0.6, dtype=np.float32)
+    rms_t = np.full(T_h, 0.7, dtype=np.float32)
+    changed = _relieve_bar_repetition(
+        hard_loop, "Hard", nm_h, flux, low_t, high_t, 0.10, rms_t, gogo_ranges=[(20, 27)], creativity="Balanced"
+    )
+    assert changed
+    verse_bars = [tuple(hard_loop[m * 48 : (m + 1) * 48].tolist()) for m in range(16)]
+    assert len(set(verse_bars)) >= 4, f"Expected Hard mid-song verse loop to diversify, got {len(set(verse_bars))} unique bars"
+
+    # 3. Verify audio-synced Gradio measure preview renders timestamps (-OFFSET = 1.5s), #GOGOSTART badges, & playhead JSON
+    preview_html = render_tja_preview_html(stuck_tja, course="Normal")
+    assert "taiko-lane-sync-root" in preview_html
+    assert "taiko-playhead" in preview_html
+    assert "#GOGOSTART" in preview_html
+    assert "M1 · 0:01" in preview_html
+    assert "requestAnimationFrame" in TAIKO_PREVIEW_SYNC_JS
+    m_attr = re.search(r"data-measures='([^']+)'", preview_html)
+    assert m_attr is not None
+    import html as _html
+    payload = json.loads(_html.unescape(m_attr.group(1)))
+    assert len(payload) == 32
+    assert abs(payload[0]["s"] - 1.5) < 1e-3  # chart_start_sec == -OFFSET == +1.5s
+    assert payload[12]["gogo"] is True
+    assert payload[0]["sec"] == "INTRO"
+    assert payload[25]["sec"] == "OUTRO"
+
+
+
 
 
 

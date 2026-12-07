@@ -289,6 +289,104 @@ def _detect_mid_song_bpm_drift(
     return bpm_changes, measure_starts
 
 
+def _compute_waveform_attack_env(y: np.ndarray, sr: int) -> Tuple[np.ndarray, float]:
+    """Compute smoothed 5ms RMS attack-rise envelope from audio waveform."""
+    hop_w = max(1, int(round(0.005 * sr)))
+    n_blocks = len(y) // hop_w
+    if n_blocks < 4:
+        return np.zeros(0, dtype=np.float64), hop_w / float(sr)
+    frames = y[: n_blocks * hop_w].reshape(n_blocks, hop_w)
+    rms5 = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    prev_min = np.minimum(np.roll(rms5, 1), np.roll(rms5, 2))
+    d5 = np.maximum(0.0, rms5 - prev_min)
+    d5[:2] = 0.0
+    return gaussian_filter1d(d5, sigma=1.2), hop_w / float(sr)
+
+
+def _refine_phase_with_waveform_attack(
+    attack_env: np.ndarray,
+    attack_dt: float,
+    bpm: float,
+    phi: float,
+    t_start_sec: float = 0.0,
+    t_end_sec: Optional[float] = None,
+) -> Tuple[float, float]:
+    """Refine beat phase within [-20ms, +32ms] against sharpest 5ms waveform transient attacks.
+
+    Returns (refined_phi, applied_delta_sec). Only shifts when transient alignment improves >=12%.
+    """
+    beat_dur = 60.0 / bpm
+    n_att = len(attack_env)
+    if n_att < 20 or float(np.max(attack_env)) <= 1e-9:
+        return float(phi % beat_dur), 0.0
+
+    dur_att = n_att * attack_dt
+    end_t = min(dur_att - 0.1, t_end_sec) if t_end_sec is not None else (dur_att - 0.1)
+    if end_t - t_start_sec < 4.0 * beat_dur:
+        return float(phi % beat_dur), 0.0
+
+    deltas = np.linspace(-0.020, 0.032, 27)
+    scores = np.zeros(len(deltas), dtype=np.float64)
+    for i, dl in enumerate(deltas):
+        cand_ph = (phi + dl) % beat_dur
+        ts = np.arange(cand_ph, end_t, beat_dur)
+        if t_start_sec > 0.0:
+            ts = ts[ts >= t_start_sec]
+        if len(ts) < 4:
+            continue
+        idx = np.clip((ts / attack_dt).astype(int), 0, n_att - 1)
+        scores[i] = float(np.mean(attack_env[idx]))
+
+    best_i = int(np.argmax(scores))
+    zero_i = int(np.argmin(np.abs(deltas)))
+    best_dl = float(deltas[best_i])
+    if abs(best_dl) >= 0.006 and scores[zero_i] > 1e-9 and scores[best_i] >= scores[zero_i] * 1.12:
+        return float((phi + best_dl) % beat_dur), best_dl
+    return float(phi % beat_dur), 0.0
+
+
+def _snap_downbeat_k_mod4(
+    k_drop: int,
+    phi_main_global: float,
+    beat_main: float,
+    tempo_env: np.ndarray,
+    bass_diff: Optional[np.ndarray],
+    chroma_diff: Optional[np.ndarray],
+    n_frames: int,
+    frame_dur: float,
+    duration_sec: float,
+    min_fwd_preferred: int = 2,
+) -> int:
+    """Snap beat index `k_drop` onto the true mod-4 Beat-1 downbeat of the main section."""
+    if bass_diff is None or chroma_diff is None or len(bass_diff) < n_frames or len(chroma_diff) < n_frames:
+        return k_drop
+    all_frame_times = np.arange(n_frames, dtype=np.float64) * frame_dur
+    env_all_smooth = gaussian_filter1d(tempo_env / (float(np.max(tempo_env)) + 1e-9), sigma=0.85)
+    main_beat_ks = np.arange(max(0, k_drop), int((duration_sec - phi_main_global) / beat_main))
+    if len(main_beat_ks) < 16:
+        return k_drop
+    main_bt = phi_main_global + main_beat_ks.astype(np.float64) * beat_main
+    b_onset = np.interp(main_bt, all_frame_times, env_all_smooth)
+    b_bass = np.interp(main_bt, all_frame_times, bass_diff[:n_frames])
+    b_chroma = np.interp(main_bt, all_frame_times, chroma_diff[:n_frames])
+    comb = 0.45 * b_bass + 0.35 * b_chroma + 0.20 * b_onset
+    mod4_scores = [
+        float(np.mean(comb[(main_beat_ks % 4) == m4])) if np.any((main_beat_ks % 4) == m4) else 0.0
+        for m4 in range(4)
+    ]
+    best_m4 = int(np.argmax(mod4_scores))
+    max_s, min_s = max(mod4_scores), min(mod4_scores)
+    if max_s > 1e-9 and (max_s - min_s) / max_s >= 0.08:
+        cur_m4 = k_drop % 4
+        if cur_m4 != best_m4:
+            diff_fwd = (best_m4 - cur_m4) % 4
+            diff_bwd = diff_fwd - 4  # -1, -2, or -3 beats
+            shift_k = diff_fwd if diff_fwd <= min_fwd_preferred else diff_bwd
+            if k_drop + shift_k >= 2:
+                return k_drop + shift_k
+    return k_drop
+
+
 def _detect_slow_intro_bpm_change(
     tempo_env: np.ndarray,
     perc_norm: np.ndarray,
@@ -419,31 +517,9 @@ def _detect_slow_intro_bpm_change(
 
     # Snap main-section entry to the closest true main-BPM Beat-1 downbeat near t_drop!
     k_drop = int(round((t_drop - phi_main_global) / beat_main))
-    if bass_diff is not None and chroma_diff is not None and len(bass_diff) >= n_frames and len(chroma_diff) >= n_frames:
-        all_frame_times = np.arange(n_frames, dtype=np.float64) * frame_dur
-        env_all_smooth = gaussian_filter1d(tempo_env / (float(np.max(tempo_env)) + 1e-9), sigma=0.85)
-        main_beat_ks = np.arange(max(0, k_drop), int((duration_sec - phi_main_global) / beat_main))
-        if len(main_beat_ks) >= 16:
-            main_bt = phi_main_global + main_beat_ks.astype(np.float64) * beat_main
-            b_onset = np.interp(main_bt, all_frame_times, env_all_smooth)
-            b_bass = np.interp(main_bt, all_frame_times, bass_diff[:n_frames])
-            b_chroma = np.interp(main_bt, all_frame_times, chroma_diff[:n_frames])
-            comb = 0.45 * b_bass + 0.35 * b_chroma + 0.20 * b_onset
-            mod4_scores = [
-                float(np.mean(comb[(main_beat_ks % 4) == m4])) if np.any((main_beat_ks % 4) == m4) else 0.0
-                for m4 in range(4)
-            ]
-            best_m4 = int(np.argmax(mod4_scores))
-            max_s, min_s = max(mod4_scores), min(mod4_scores)
-            if max_s > 1e-9 and (max_s - min_s) / max_s >= 0.08:
-                cur_m4 = k_drop % 4
-                if cur_m4 != best_m4:
-                    diff_fwd = (best_m4 - cur_m4) % 4
-                    diff_bwd = diff_fwd - 4  # -1, -2, or -3 beats
-                    # Pick the closest true downbeat to t_drop (slight preference for forward <=2 beats so drums have started)
-                    shift_k = diff_fwd if diff_fwd <= 2 else diff_bwd
-                    if k_drop + shift_k >= 2:
-                        k_drop += shift_k
+    k_drop = _snap_downbeat_k_mod4(
+        k_drop, phi_main_global, beat_main, tempo_env, bass_diff, chroma_diff, n_frames, frame_dur, duration_sec
+    )
     t_main_start = phi_main_global + k_drop * beat_main
     if t_main_start < 4.0:
         return None
@@ -466,6 +542,385 @@ def _detect_slow_intro_bpm_change(
     ]
     bpm_changes = {n_intro_m: round(bpm_main, 2)}
     return round(fine_best_bpm, 2), round(intro_origin, 4), bpm_changes, measure_starts, total_m
+
+
+def _detect_intro_phase_jump_bpm_change(
+    tempo_env: np.ndarray,
+    full_norm: np.ndarray,
+    perc_norm: np.ndarray,
+    rms: np.ndarray,
+    sr: int,
+    hop_length: int,
+    global_bpm: float,
+    duration_sec: float,
+    attack_env: Optional[np.ndarray] = None,
+    attack_dt: float = 0.005,
+    bass_diff: Optional[np.ndarray] = None,
+    chroma_diff: Optional[np.ndarray] = None,
+) -> Optional[Tuple[float, float, Dict[int, float], List[float], int, float]]:
+    """Detect a same-BPM intro-to-main phase discontinuity caused by a breath/rubato pause
+    before the drums drop in (e.g., half-beat shift between acoustic intro and rock band).
+
+    Emits a 1-bar #BPMCHANGE bridge immediately before the main section so both intro and main
+    stay tightly beat-locked with zero drift across the rest of the track.
+    Returns (bpm_main, intro_origin, bpm_changes, measure_starts, num_measures, main_attack_delta) or None.
+    """
+    n_frames = len(tempo_env)
+    if duration_sec < 45.0 or global_bpm < 95.0 or n_frames < 200:
+        return None
+
+    frame_dur = hop_length / float(sr)
+    beat_dur = 60.0 / global_bpm
+    env_smooth = gaussian_filter1d(tempo_env / (float(np.max(tempo_env)) + 1e-9), sigma=0.85)
+    full_smooth = gaussian_filter1d(full_norm / (float(np.max(full_norm)) + 1e-9), sigma=0.85)
+    med_rms = float(np.percentile(rms, 60)) if len(rms) else 0.0
+    frame_times_all = np.arange(n_frames, dtype=np.float64) * frame_dur
+
+    best_cand: Optional[Tuple[float, float, int, float]] = None
+    win = max(12, int(round(3.0 / frame_dur)))
+    win_near = max(8, int(round(2.0 / frame_dur)))
+    pad_f = max(4, int(round(1.0 / frame_dur)))
+
+    for t_sp in np.arange(8.0, min(28.0, duration_sec * 0.28), 0.5):
+        f_sp = int(round(float(t_sp) / frame_dur))
+        f_end_in = f_sp - pad_f
+        if f_end_in < int(round(6.0 / frame_dur)) or (n_frames - f_sp) < int(round(20.0 / frame_dur)):
+            continue
+        pre_p = float(np.mean(perc_norm[max(0, f_sp - win) : f_sp])) + 1e-5
+        post_p = float(np.mean(perc_norm[f_sp : min(n_frames, f_sp + win * 2)]))
+        p_rat = post_p / pre_p
+        pre_near = float(np.mean(perc_norm[max(0, f_sp - win_near) : f_sp])) + 1e-5
+        post_near = float(np.mean(perc_norm[f_sp : min(n_frames, f_sp + win_near)]))
+        p_rat_near = post_near / pre_near
+        if p_rat < 1.80 or p_rat_near < 1.80:
+            continue
+
+        in_seg = full_smooth[:f_end_in]
+        ma_seg = env_smooth[f_sp:]
+        t_in = np.arange(len(in_seg), dtype=np.float64) * frame_dur
+        t_ma = np.arange(len(ma_seg), dtype=np.float64) * frame_dur
+
+        _, ph_in, b_in, _, _ = _vectorized_bpm_phase_score(in_seg, t_in, len(in_seg) * frame_dur, global_bpm, num_phases=96)
+        _, ph_ma_rel, b_ma, _, _ = _vectorized_bpm_phase_score(
+            ma_seg, t_ma, len(ma_seg) * frame_dur, global_bpm, num_phases=96
+        )
+        ph_ma = (f_sp * frame_dur + ph_ma_rel) % beat_dur
+        diff = ((ph_ma - ph_in + 0.5 * beat_dur) % beat_dur) - 0.5 * beat_dur
+        if abs(diff) < 0.22 * beat_dur:
+            continue
+
+        bt_in = np.arange(ph_in, len(in_seg) * frame_dur, beat_dur)
+        if len(bt_in) == 0:
+            continue
+        active_beats = int(np.sum(np.interp(bt_in, frame_times_all, rms) >= med_rms * 0.30))
+        if active_beats < 12:
+            continue
+
+        q_in = 0.5 * (
+            float(np.mean(np.interp(bt_in + 0.25 * beat_dur, t_in, in_seg)))
+            + float(np.mean(np.interp(bt_in + 0.75 * beat_dur, t_in, in_seg)))
+        )
+        in_contrast = (b_in - q_in) / max(1e-6, b_in)
+        if in_contrast < 0.48:
+            continue
+
+        b_in_at_ma = float(np.mean(np.interp(np.arange(ph_ma, len(in_seg) * frame_dur, beat_dur), t_in, in_seg)))
+        ph_ma_in_seg = (ph_in - f_sp * frame_dur) % beat_dur
+        b_ma_at_in = float(np.mean(np.interp(np.arange(ph_ma_in_seg, len(ma_seg) * frame_dur, beat_dur), t_ma, ma_seg)))
+
+        in_rat = b_in / max(1e-6, b_in_at_ma)
+        ma_rat = b_ma / max(1e-6, b_ma_at_in)
+        if in_rat >= 1.25 and ma_rat >= 1.32:
+            score = in_rat * ma_rat * min(3.5, p_rat)
+            if best_cand is None or score > best_cand[0]:
+                best_cand = (score, float(t_sp), f_sp, ph_in)
+
+    if best_cand is None:
+        return None
+
+    _, t_drop, f_sp, _ = best_cand
+    f_end_in = f_sp - pad_f
+    bpm_main, phi_main_rel = _detect_precise_bpm_and_phase(tempo_env[f_sp:], sr, hop_length, bpm_override=None)
+    beat_main = 60.0 / bpm_main
+    phi_main_global = (f_sp * frame_dur + phi_main_rel) % beat_main
+
+    applied_delta = 0.0
+    if attack_env is not None and len(attack_env) > 0:
+        phi_main_global, applied_delta = _refine_phase_with_waveform_attack(
+            attack_env, attack_dt, bpm_main, phi_main_global, t_start_sec=t_drop
+        )
+
+    in_seg = full_smooth[:f_end_in]
+    t_in = np.arange(len(in_seg), dtype=np.float64) * frame_dur
+    _, raw_ph_in, _, _, _ = _vectorized_bpm_phase_score(in_seg, t_in, len(in_seg) * frame_dur, bpm_main, num_phases=128)
+    phi_intro = (raw_ph_in - ONSET_LATENCY_COMP_SEC) % beat_main
+    if attack_env is not None and len(attack_env) > 0:
+        phi_intro, _ = _refine_phase_with_waveform_attack(
+            attack_env, attack_dt, bpm_main, phi_intro, t_start_sec=0.3, t_end_sec=max(4.0, t_drop - 1.0)
+        )
+
+    # Confirm post-refinement phase shift still warrants a bridge bar
+    post_diff = ((phi_main_global - phi_intro + 0.5 * beat_main) % beat_main) - 0.5 * beat_main
+    if abs(post_diff) < 0.20 * beat_main:
+        return None
+
+    # Snap main-section Beat 1 downbeat near t_drop (prefer landing on/after t_drop)
+    k_drop = int(math.ceil((t_drop - 0.15 * beat_main - phi_main_global) / beat_main))
+    k_drop = _snap_downbeat_k_mod4(
+        k_drop,
+        phi_main_global,
+        beat_main,
+        tempo_env,
+        bass_diff,
+        chroma_diff,
+        n_frames,
+        frame_dur,
+        duration_sec,
+        min_fwd_preferred=3,
+    )
+    t_main_start = phi_main_global + k_drop * beat_main
+    if t_main_start < 4.0:
+        return None
+
+    # Anchor intro Measure 0 start on intro Beat-1 phase
+    if bass_diff is not None and chroma_diff is not None and len(bass_diff) >= f_end_in and len(chroma_diff) >= f_end_in:
+        intro_origin = _detect_first_beat_sec(
+            full_norm[:f_end_in],
+            rms[:f_end_in],
+            bass_diff[:f_end_in],
+            chroma_diff[:f_end_in],
+            sr,
+            hop_length,
+            bpm_main,
+            phi_intro,
+        )
+    else:
+        intro_origin = phi_intro
+    while intro_origin < -0.40 * beat_main:
+        intro_origin += 4.0 * beat_main
+
+    main_m_dur = 4.0 * beat_main
+    n_full = max(1, int(round((t_main_start - intro_origin - main_m_dur) / main_m_dur)))
+    bridge_dur = t_main_start - (intro_origin + n_full * main_m_dur)
+    while bridge_dur < 0.72 * main_m_dur and n_full > 1:
+        n_full -= 1
+        bridge_dur = t_main_start - (intro_origin + n_full * main_m_dur)
+    while bridge_dur > 1.38 * main_m_dur:
+        n_full += 1
+        bridge_dur = t_main_start - (intro_origin + n_full * main_m_dur)
+
+    if bridge_dur <= 0.5 * main_m_dur:
+        return None
+
+    bpm_bridge = round(240.0 / bridge_dur, 2)
+    bpm_main_r = round(bpm_main, 2)
+    if bpm_bridge == bpm_main_r or bpm_bridge < 0.65 * bpm_main_r or bpm_bridge > 1.45 * bpm_main_r:
+        return None
+
+    actual_bridge_dur = 240.0 / bpm_bridge
+    intro_origin = t_main_start - actual_bridge_dur - n_full * main_m_dur
+
+    n_main_m = max(1, int(math.ceil(max(0.5, duration_sec - t_main_start) / main_m_dur)))
+    total_m = n_full + 1 + n_main_m
+
+    measure_starts = (
+        [intro_origin + m * main_m_dur for m in range(n_full)]
+        + [intro_origin + n_full * main_m_dur]
+        + [t_main_start + m * main_m_dur for m in range(n_main_m)]
+    )
+    bpm_changes = {n_full: bpm_bridge, n_full + 1: bpm_main_r}
+    return bpm_main_r, round(intro_origin, 4), bpm_changes, measure_starts, total_m, applied_delta
+
+
+def _detect_live_rubato_beat_grid(
+    tempo_env: np.ndarray,
+    sr: int,
+    hop_length: int,
+    base_bpm: float,
+    measure_starts: List[float],
+    measure_bpm_changes: Dict[int, float],
+    duration_sec: float,
+    rms: Optional[np.ndarray] = None,
+    bass_diff: Optional[np.ndarray] = None,
+    chroma_diff: Optional[np.ndarray] = None,
+) -> Optional[Tuple[float, Dict[int, float], List[float], int]]:
+    """Track true live orchestral/acoustic rubato tempo swings (beyond ±4% clamping) using
+    DP beat tracking when the fixed/±4%-clamped grid still exhibits pervasive beat drift.
+
+    Returns (init_bpm, bpm_changes, measure_starts, num_measures) or None.
+    """
+    n_frames = len(tempo_env)
+    if duration_sec < 60.0 or n_frames < 400 or len(measure_starts) < 24:
+        return None
+    if float(np.max(tempo_env)) <= 1e-9:
+        return None
+
+    frame_dur = hop_length / float(sr)
+    beat_dur = 60.0 / base_bpm
+    env_norm = tempo_env / (float(np.max(tempo_env)) + 1e-9)
+    env_smooth = gaussian_filter1d(env_norm, sigma=0.85)
+
+    try:
+        _, beat_frames = librosa.beat.beat_track(
+            onset_envelope=env_norm, sr=sr, hop_length=hop_length, start_bpm=base_bpm, tightness=65, trim=False
+        )
+    except Exception:
+        return None
+
+    bt_raw = np.asarray(beat_frames, dtype=np.float64) * frame_dur
+    if len(bt_raw) < 32:
+        return None
+    # librosa beat_track frames track onset_envelope peaks; a gentle 12ms attack lead aligns directly to transients
+    rubato_latency = min(0.012, ONSET_LATENCY_COMP_SEC)
+    bt_comp = np.maximum(0.0, bt_raw - rubato_latency)
+
+    # Reconstruct beat grid produced so far
+    old_beats_list: List[float] = []
+    cur_b = base_bpm
+    for m, m_t in enumerate(measure_starts):
+        if m in measure_bpm_changes:
+            cur_b = measure_bpm_changes[m]
+        bd = 60.0 / cur_b
+        for k in range(4):
+            t_k = m_t + k * bd
+            if t_k < duration_sec:
+                old_beats_list.append(t_k)
+    old_beats = np.array(old_beats_list, dtype=np.float64)
+    if len(old_beats) < 32:
+        return None
+
+    def _wrapped_errs(beats_arr: np.ndarray) -> Tuple[List[float], np.ndarray]:
+        block_abs_meds: List[float] = []
+        for m0 in range(0, len(beats_arr) - 15, 16):
+            sub = beats_arr[m0 : m0 + 16]
+            if sub[0] < 4.0 or sub[-1] > duration_sec - 4.0:
+                continue
+            wrapped_abs = [
+                abs((((gb - bt_comp[int(np.argmin(np.abs(bt_comp - gb)))]) + 0.5 * beat_dur) % beat_dur) - 0.5 * beat_dur)
+                for gb in sub
+            ]
+            block_abs_meds.append(float(np.median(wrapped_abs)))
+        inner = beats_arr[(beats_arr >= 4.0) & (beats_arr <= duration_sec - 4.0)]
+        if len(inner) == 0:
+            return block_abs_meds, np.zeros(0, dtype=np.float64)
+        abs_errs = np.array(
+            [
+                abs((((gb - bt_comp[int(np.argmin(np.abs(bt_comp - gb)))]) + 0.5 * beat_dur) % beat_dur) - 0.5 * beat_dur)
+                for gb in inner
+            ],
+            dtype=np.float64,
+        )
+        return block_abs_meds, abs_errs
+
+    block_meds, old_abs_errs = _wrapped_errs(old_beats)
+    if len(block_meds) < 10 or len(old_abs_errs) < 24:
+        return None
+
+    old_med_err = float(np.median(old_abs_errs))
+    p75_err = float(np.percentile(old_abs_errs, 75))
+    frac_bad = float(sum(1 for x in block_meds if x >= 0.14 * beat_dur)) / float(len(block_meds))
+    if not (old_med_err >= 0.14 * beat_dur and p75_err >= 0.25 * beat_dur and frac_bad >= 0.45):
+        return None
+
+    # Choose first active tracked beat >= 0.25s and refine to Beat-1 downbeat within [k_act .. k_act + 3]
+    k_act = 0
+    if rms is not None and len(rms) == n_frames:
+        rms_floor = float(np.percentile(rms, 60)) * 0.12
+        for idx, t_c in enumerate(bt_comp):
+            fr = int(round((t_c + ONSET_LATENCY_COMP_SEC) / frame_dur))
+            if t_c >= 0.25 and 0 <= fr < n_frames and (rms[fr] >= rms_floor or env_smooth[fr] >= 0.10):
+                k_act = idx
+                break
+    else:
+        for idx, t_c in enumerate(bt_comp):
+            if t_c >= 0.25:
+                k_act = idx
+                break
+
+    k0 = k_act
+    if bass_diff is not None and chroma_diff is not None and len(bass_diff) >= n_frames and len(chroma_diff) >= n_frames:
+        cands_k = [k for k in range(k_act, min(len(bt_comp) - 16, k_act + 4)) if bt_comp[k] <= 2.2]
+        if cands_k:
+            best_sc = -1.0
+            frame_times_all = np.arange(n_frames, dtype=np.float64) * frame_dur
+            for ck in cands_k:
+                sample_ts = bt_comp[ck : min(len(bt_comp), ck + 32) : 4] + ONSET_LATENCY_COMP_SEC
+                b_o = np.interp(sample_ts, frame_times_all, env_smooth)
+                b_b = np.interp(sample_ts, frame_times_all, bass_diff[:n_frames])
+                b_c = np.interp(sample_ts, frame_times_all, chroma_diff[:n_frames])
+                sc = float(np.mean(0.45 * b_b + 0.35 * b_c + 0.20 * b_o))
+                if sc > best_sc:
+                    best_sc = sc
+                    k0 = ck
+
+    # Fit clean, smooth 4-bar #BPMCHANGE blocks anchored directly to bt_comp
+    new_starts: List[float] = []
+    new_changes: Dict[int, float] = {}
+    t_cur = float(bt_comp[k0])
+    cur_bpm = round(base_bpm, 2)
+    init_bpm = cur_bpm
+    k = k0
+    m_idx = 0
+    lo_bpm = round(0.84 * base_bpm, 2)
+    hi_bpm = round(1.16 * base_bpm, 2)
+
+    while k + 8 < len(bt_comp):
+        b_bars = 4 if (k + 16 < len(bt_comp)) else 2
+        n_beats_blk = b_bars * 4
+        t_target = float(bt_comp[k + n_beats_blk])
+        raw_bpm = (60.0 * n_beats_blk) / max(0.25, t_target - t_cur)
+        needed_bpm = round(float(np.clip(raw_bpm, lo_bpm, hi_bpm)), 2)
+
+        t_proj = t_cur + n_beats_blk * (60.0 / cur_bpm)
+        if m_idx == 0:
+            init_bpm = needed_bpm
+            cur_bpm = needed_bpm
+        elif abs(t_target - t_proj) >= 0.024 or abs(needed_bpm - cur_bpm) >= 1.2:
+            cur_bpm = needed_bpm
+            new_changes[m_idx] = cur_bpm
+
+        m_dur_cur = 4.0 * (60.0 / cur_bpm)
+        for _ in range(b_bars):
+            new_starts.append(t_cur)
+            t_cur += m_dur_cur
+            m_idx += 1
+        k += n_beats_blk
+
+    # Pad tail measures up to duration_sec
+    tail_m_dur = 4.0 * (60.0 / cur_bpm)
+    while t_cur < duration_sec - 0.05:
+        new_starts.append(t_cur)
+        t_cur += tail_m_dur
+
+    if len(new_starts) < 8:
+        return None
+
+    new_beats_list: List[float] = []
+    cb_it = init_bpm
+    for m, m_t in enumerate(new_starts):
+        if m in new_changes:
+            cb_it = new_changes[m]
+        bd = 60.0 / cb_it
+        for j in range(4):
+            t_j = m_t + j * bd
+            if t_j < duration_sec:
+                new_beats_list.append(t_j)
+    new_beats = np.array(new_beats_list, dtype=np.float64)
+    if len(new_beats) < 24:
+        return None
+
+    _, new_abs_errs = _wrapped_errs(new_beats)
+    if len(new_abs_errs) < 16:
+        return None
+    new_med_err = float(np.median(new_abs_errs))
+
+    frame_times = np.arange(n_frames, dtype=np.float64) * frame_dur
+    old_env_sc = float(np.mean(np.interp(old_beats + ONSET_LATENCY_COMP_SEC, frame_times, env_smooth, left=0.0, right=0.0)))
+    new_env_sc = float(np.mean(np.interp(new_beats + rubato_latency, frame_times, env_smooth, left=0.0, right=0.0)))
+
+    if new_med_err < old_med_err * 0.65 and new_env_sc >= old_env_sc * 1.05:
+        return init_bpm, new_changes, new_starts, len(new_starts)
+    return None
 
 
 def _detect_first_beat_sec(
@@ -1248,8 +1703,16 @@ def analyze_audio(
         harm_centroid = librosa.feature.spectral_centroid(S=S_harm + 1e-6, sr=sr, n_fft=N_FFT, hop_length=HOP_LENGTH)[0][:n_frames]
         S_chroma_src = S_other + S_bass
 
-        # Tempo envelope uses ultra-clean Demucs drum stem + full mix!
-        tempo_env = 0.72 * perc_norm + 0.28 * full_norm
+        # Tempo envelope uses Demucs drum stem + full mix when drums are active, and gracefully
+        # shifts to orchestral/melodic stems on drumless acoustic/classical recordings (e.g., Lumière).
+        drum_rms_global = float(np.sqrt(np.mean(y_drums**2)))
+        total_rms_global = float(np.sqrt(np.mean(y**2)))
+        drums_active_weight = float(np.clip((drum_rms_global / (total_rms_global + 1e-6) - 0.03) / 0.12, 0.0, 1.0))
+        melodic_tempo_env = 0.52 * other_onset_norm + 0.30 * full_norm + 0.18 * vocal_onset_norm
+        tempo_env = (
+            drums_active_weight * (0.72 * perc_norm + 0.28 * full_norm)
+            + (1.0 - drums_active_weight) * melodic_tempo_env
+        )
         onset_scale_ref = float(max(1.0, np.percentile(onset_full, 95)))
         # Per-frame vocal activity ratio determines whether frame follows vocal melody or instrumental lead+drums
         rms_total_tmp = librosa.feature.rms(S=S, frame_length=N_FFT, hop_length=HOP_LENGTH)[0][:n_frames]
@@ -1257,11 +1720,18 @@ def analyze_audio(
         vocal_active_weight = np.clip(
             (vocal_rms_arr / (rms_total_tmp + 1e-6) - 0.16) / 0.20, 0.0, 1.0
         ) * (vocal_rms_arr >= v_rms_floor)
-        inst_onset = 0.55 * perc_norm + 0.45 * other_onset_norm
-        vox_onset = 0.52 * vocal_onset_norm + 0.30 * perc_norm + 0.18 * other_onset_norm
+        inst_onset = (
+            drums_active_weight * (0.55 * perc_norm + 0.45 * other_onset_norm)
+            + (1.0 - drums_active_weight) * (0.70 * other_onset_norm + 0.30 * full_norm)
+        )
+        vox_onset = (
+            drums_active_weight * (0.52 * vocal_onset_norm + 0.30 * perc_norm + 0.18 * other_onset_norm)
+            + (1.0 - drums_active_weight) * (0.62 * vocal_onset_norm + 0.38 * other_onset_norm)
+        )
         combined_onset = ((1.0 - vocal_active_weight) * inst_onset + vocal_active_weight * vox_onset) * onset_scale_ref
     else:
         # Fast CPU-only STFT HPSS fallback (margin=3.0) with mel-scaled top_db=45 dB onset envelopes
+        drums_active_weight = 1.0
         S_harm, S_perc = librosa.decompose.hpss(S, margin=3.0)
         onset_perc = _mel_stem_onset(S_perc, fmin=30.0, fmax=10000.0, top_db=45.0)
         onset_harm = _mel_stem_onset(S_harm, fmin=80.0, fmax=6000.0, top_db=45.0)
@@ -1318,8 +1788,13 @@ def analyze_audio(
     mel_S = librosa.feature.melspectrogram(S=(S_harm if stems is not None else S) ** 2, sr=sr, n_mels=40)
     mfcc = librosa.feature.mfcc(S=librosa.power_to_db(mel_S + 1e-9), n_mfcc=13)[:, :n_frames]
 
+    attack_env, attack_dt = _compute_waveform_attack_env(y, sr)
+
     bpm, beat_phi = _detect_precise_bpm_and_phase(
         tempo_env, sr, HOP_LENGTH, bpm_override=config.bpm_override
+    )
+    beat_phi, applied_attack_delta = _refine_phase_with_waveform_attack(
+        attack_env, attack_dt, bpm, beat_phi
     )
 
     first_beat_sec = _detect_first_beat_sec(
@@ -1337,12 +1812,14 @@ def analyze_audio(
     step_dur_default = measure_dur / float(subdivisions)
     frame_dur = HOP_LENGTH / float(sr)
 
-    # Check for a genuine structural slow ballad intro (e.g., 80 -> 128 BPM) before building constant grid
+    # Check for a genuine structural slow ballad intro (e.g., 80 -> 128 BPM) or same-BPM phase-jump intro
+    intro_perc_signal = perc_norm * drums_active_weight
     slow_intro = None
+    phase_jump_intro = None
     if config.bpm_override is None:
         slow_intro = _detect_slow_intro_bpm_change(
             tempo_env,
-            perc_norm,
+            intro_perc_signal,
             rms,
             sr,
             HOP_LENGTH,
@@ -1352,9 +1829,32 @@ def analyze_audio(
             bass_diff=bass_diff,
             chroma_diff=chroma_diff,
         )
+        if slow_intro is None:
+            phase_jump_intro = _detect_intro_phase_jump_bpm_change(
+                tempo_env,
+                full_norm,
+                intro_perc_signal,
+                rms,
+                sr,
+                HOP_LENGTH,
+                bpm,
+                duration_sec,
+                attack_env=attack_env,
+                attack_dt=attack_dt,
+                bass_diff=bass_diff,
+                chroma_diff=chroma_diff,
+            )
 
     if slow_intro is not None:
+        applied_attack_delta = 0.0
         bpm, first_beat_sec, measure_bpm_changes, measure_starts, num_measures = slow_intro
+        offset_sec = calculate_tja_offset(first_beat_sec, config.offset_adjust_sec)
+        beat_dur = 60.0 / bpm
+        measure_dur = 4.0 * beat_dur
+        if config.offset_adjust_sec != 0.0:
+            measure_starts = [t + config.offset_adjust_sec for t in measure_starts]
+    elif phase_jump_intro is not None:
+        bpm, first_beat_sec, measure_bpm_changes, measure_starts, num_measures, applied_attack_delta = phase_jump_intro
         offset_sec = calculate_tja_offset(first_beat_sec, config.offset_adjust_sec)
         beat_dur = 60.0 / bpm
         measure_dur = 4.0 * beat_dur
@@ -1372,9 +1872,32 @@ def analyze_audio(
             measure_bpm_changes, measure_starts = _detect_mid_song_bpm_drift(
                 tempo_env, sr, HOP_LENGTH, bpm, grid_origin, num_measures
             )
+            rubato_grid = _detect_live_rubato_beat_grid(
+                tempo_env,
+                sr,
+                HOP_LENGTH,
+                bpm,
+                measure_starts,
+                measure_bpm_changes,
+                duration_sec,
+                rms=rms,
+                bass_diff=bass_diff,
+                chroma_diff=chroma_diff,
+            )
+            if rubato_grid is not None:
+                applied_attack_delta = max(0.0, ONSET_LATENCY_COMP_SEC - 0.012)
+                bpm, measure_bpm_changes, measure_starts, num_measures = rubato_grid
+                first_beat_sec = round(measure_starts[0], 4)
+                offset_sec = calculate_tja_offset(first_beat_sec, config.offset_adjust_sec)
+                beat_dur = 60.0 / bpm
+                measure_dur = 4.0 * beat_dur
+                if config.offset_adjust_sec != 0.0:
+                    measure_starts = [t + config.offset_adjust_sec for t in measure_starts]
         else:
             measure_bpm_changes = {}
             measure_starts = [grid_origin + m * measure_dur for m in range(num_measures)]
+
+    effective_onset_latency = max(0.0, ONSET_LATENCY_COMP_SEC - applied_attack_delta)
 
     # Build exact per-step timestamps respecting any #BPMCHANGE corrections
     step_times: List[float] = []
@@ -1403,7 +1926,7 @@ def analyze_audio(
         units="frames",
     )
     peak_times = np.array(
-        [max(0.0, int(pf) * frame_dur - ONSET_LATENCY_COMP_SEC) for pf in peak_frames if 0 <= int(pf) < n_frames],
+        [max(0.0, int(pf) * frame_dur - effective_onset_latency) for pf in peak_frames if 0 <= int(pf) < n_frames],
         dtype=np.float64,
     )
     slot_peak_frame: dict[int, Tuple[int, float]] = {}
@@ -1411,7 +1934,7 @@ def analyze_audio(
         pf_int = int(pf)
         if pf_int < 0 or pf_int >= n_frames:
             continue
-        t_peak = max(0.0, pf_int * frame_dur - ONSET_LATENCY_COMP_SEC)
+        t_peak = max(0.0, pf_int * frame_dur - effective_onset_latency)
         slot_idx = int(np.searchsorted(step_times_arr, t_peak))
         # Compare slot_idx and slot_idx - 1 for closest match
         best_slot = slot_idx
@@ -1431,7 +1954,7 @@ def analyze_audio(
         step_idx = idx % subdivisions
         t_step = step_times[idx]
         half_win_frames = max(1, int(round((0.42 * step_durs[idx]) / frame_dur)))
-        center_frame = int(round((t_step + ONSET_LATENCY_COMP_SEC) / frame_dur))
+        center_frame = int(round((t_step + effective_onset_latency) / frame_dur))
 
         if center_frame < 0 or center_frame >= n_frames:
             steps.append(

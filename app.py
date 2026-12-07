@@ -18,14 +18,16 @@ import gradio as gr
 from yt_to_tja.config import (
     ALL_DIFFICULTY_ORDER,
     CHART_STYLES,
+    CREATIVITY_LEVELS,
     ChartConfig,
     DEFAULT_OPENTAIKO_SONGS_DIR,
     DIFFICULTY_ORDER,
+    get_creativity_profile,
 )
 from yt_to_tja.evaluator import NamcoQualityReport, evaluate_tja_namco_quality
 from yt_to_tja.pipeline import run_pipeline
 from yt_to_tja.utils import DependencyError, check_ffmpeg, format_tja_offset
-from yt_to_tja.visualizer import render_tja_visual_preview
+from yt_to_tja.visualizer import TAIKO_PREVIEW_SYNC_JS, render_tja_preview_html
 
 DEFAULT_OUTPUT_DIR = Path("output")
 
@@ -146,6 +148,7 @@ def _convert_handler(
     local_audio: Optional[str],
     difficulties: List[str],
     chart_style: str,
+    creativity: str,
     stem_mode_label: str,
     enable_gogo: bool,
     sensitivity: float,
@@ -189,9 +192,15 @@ def _convert_handler(
         browser_arg = None
 
     stem_mode = "fast" if "Fast" in (stem_mode_label or "") else "demucs"
+    c_prof = get_creativity_profile(creativity)
+    temp_val = max(0.0, min(2.0, float(ml_temperature)))
+    temp_override: Optional[float] = (
+        None if abs(temp_val - c_prof.ml_temperature) < 1e-4 else temp_val
+    )
     config = ChartConfig(
         difficulties=list(difficulties),
         chart_style=chart_style,
+        creativity=c_prof.name,
         stem_mode=stem_mode,
         enable_gogo_time=bool(enable_gogo),
         sensitivity=float(sensitivity),
@@ -201,7 +210,7 @@ def _convert_handler(
         offset_adjust_sec=float(offset_adjust or 0.0),
         genre=(genre or "Variety").strip(),
         ml_model_path=ml_model_arg,
-        ml_temperature=max(0.0, min(2.0, float(ml_temperature))),
+        ml_temperature=temp_override,
     )
 
     def _on_progress(frac: float, msg: str) -> None:
@@ -273,7 +282,7 @@ def _convert_handler(
     ]
 
     default_preview_course = "Oni" if "Oni" in [s.course for s in result.course_stats] else result.course_stats[-1].course
-    lane_html = render_tja_visual_preview(result.tja_content, course=default_preview_course, max_measures=24)
+    lane_html = render_tja_preview_html(result.tja_content, course=default_preview_course)
 
     thumb_out = str(result.metadata.thumbnail_path) if result.metadata.thumbnail_path and result.metadata.thumbnail_path.exists() else None
     zip_out = str(result.zip_path) if result.zip_path else None
@@ -305,7 +314,7 @@ def _convert_handler(
 def _update_lane_preview(tja_content: str, selected_course: str) -> str:
     if not tja_content:
         return "<div style='padding:12px;color:#888;'>Generate a chart to preview its Taiko note lane.</div>"
-    return render_tja_visual_preview(tja_content, course=selected_course, max_measures=24)
+    return render_tja_preview_html(tja_content, course=selected_course)
 
 
 def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
@@ -365,6 +374,13 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                         label="Charting Style (Fun Factor)",
                         info="Arcade Fun uses procedural Namco motifs; ML Transformer uses the neural model trained on ~3,000 official songs.",
                     )
+                    creativity = gr.Radio(
+                        choices=list(CREATIVITY_LEVELS),
+                        value="Balanced",
+                        label="Creativity",
+                        info="Safe = tighter & predictable; Balanced = catchy chorus hooks + varied verses; Creative = playful rhythms & wider motif variety.",
+                    )
+                with gr.Row():
                     stem_mode_radio = gr.Radio(
                         choices=["High Quality (Demucs)", "Fast (HPSS CPU-only)"],
                         value="High Quality (Demucs)",
@@ -381,10 +397,10 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                     ml_temperature = gr.Slider(
                         minimum=0.0,
                         maximum=1.5,
-                        step=0.05,
-                        value=0.80,
-                        label="ML Sampling Temperature",
-                        info="Lower = safer/tighter; higher = more varied (default: 0.80).",
+                        step=0.01,
+                        value=0.95,
+                        label="ML Sampling Temperature Override",
+                        info="Auto-synced with Creativity (Safe 0.78 / Balanced 0.95 / Creative 1.08); drag manually to override.",
                     )
                     ml_model_path = gr.Textbox(
                         label="ML Checkpoint Path (optional)",
@@ -463,7 +479,11 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                 )
                 with gr.Row():
                     thumb_preview = gr.Image(label="Thumbnail", height=140, interactive=False)
-                    audio_preview = gr.Audio(label="Converted 44.1 kHz Stereo audio.ogg", interactive=False)
+                    audio_preview = gr.Audio(
+                        label="Converted 44.1 kHz Stereo audio.ogg",
+                        interactive=False,
+                        elem_id="taiko-audio-preview",
+                    )
                     zip_download = gr.File(label="Download Playable Song Folder (.zip)", interactive=False)
 
                 preview_course = gr.Dropdown(
@@ -473,8 +493,10 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                 )
                 lane_preview = gr.HTML(
                     "<div style='padding:14px;border:1px dashed #45475a;border-radius:10px;color:#888;'>"
-                    "Interactive Taiko note-lane preview (Don / Ka / Big Notes / Drumrolls / Go-Go Time) will render here."
-                    "</div>"
+                    "Audio-synced Taiko note-lane preview (measure timestamps, section/#GOGOSTART badges, and live playhead) will render here."
+                    "</div>",
+                    elem_id="taiko-lane-preview",
+                    js_on_load=TAIKO_PREVIEW_SYNC_JS,
                 )
 
                 stats_table = gr.Dataframe(
@@ -521,6 +543,9 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
         def _toggle_ml_options(style: str):
             return gr.update(visible=(style == "ML Transformer"))
 
+        def _sync_temp_to_creativity(level: str):
+            return gr.update(value=get_creativity_profile(level).ml_temperature)
+
         source_mode.change(
             fn=_toggle_source,
             inputs=[source_mode],
@@ -533,6 +558,12 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
             outputs=[ml_options_row],
         )
 
+        creativity.change(
+            fn=_sync_temp_to_creativity,
+            inputs=[creativity],
+            outputs=[ml_temperature],
+        )
+
         generate_btn.click(
             fn=_convert_handler,
             inputs=[
@@ -541,6 +572,7 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                 local_audio,
                 difficulties,
                 chart_style,
+                creativity,
                 stem_mode_radio,
                 enable_gogo,
                 sensitivity,

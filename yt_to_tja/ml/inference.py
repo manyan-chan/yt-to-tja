@@ -17,6 +17,7 @@ from yt_to_tja.config import (
     CourseStats,
     DEFAULT_DIFFICULTY_PRESETS,
     SongMetadata,
+    get_creativity_profile,
 )
 from yt_to_tja.downloader import AUDIO_FILENAME
 from yt_to_tja.generator import (
@@ -196,6 +197,215 @@ def _gogo_probs_to_ranges(
                 merged[-1] = (s_last, cur_end)
 
     return merged
+
+
+def _snap_gogo_span_to_4bars(
+    start: int,
+    end: int,
+    num_measures: int,
+    bar_energy: Optional[np.ndarray] = None,
+    min_len: int = 4,
+) -> Optional[Tuple[int, int]]:
+    """Align a Go-Go measure span cleanly to 4-bar phrase boundaries without pulling in silent bars."""
+    s = max(0, int(start))
+    e = min(num_measures - 1, int(end))
+    if e < s:
+        return None
+    if num_measures >= 24:
+        if s % 4 == 1 and s >= 4 and (bar_energy is None or float(bar_energy[s - 1]) >= 0.45):
+            s -= 1
+        elif s % 4 == 3 and s + 1 <= e:
+            s += 1
+        elif s % 4 == 2 and s + 2 <= e and (e - s + 1) >= min_len + 2:
+            s += 2
+        if (e + 1) % 4 == 1 and e - 1 >= s:
+            e -= 1
+        elif (e + 1) % 4 == 3 and e + 1 < num_measures and (bar_energy is None or float(bar_energy[e + 1]) >= 0.45):
+            e += 1
+        elif (e + 1) % 4 == 2 and e - 2 >= s and (e - s + 1) >= min_len + 2:
+            e -= 2
+        if s < 4:
+            s = 4
+    if e - s + 1 < min_len:
+        return None
+    return (s, e)
+
+
+def _fuse_gogo_ranges(
+    ml_ranges: List[Tuple[int, int]],
+    audio_ranges: List[Tuple[int, int]],
+    num_measures: int,
+    gogo_probs: Optional[np.ndarray] = None,
+    bar_rms: Optional[np.ndarray] = None,
+    measure_energies: Optional[List[float]] = None,
+    ticks_per_meas: int = 48,
+    bpm: float = 140.0,
+) -> List[Tuple[int, int]]:
+    """Fuse ML Go-Go spans with high-confidence audio chorus ranges (`analysis.gogo_ranges`).
+
+    Prevents single-chorus ML under-coverage (e.g. <18% share when ML misses Chorus 1 or
+    truncates a chorus) while respecting clean 4-bar boundaries and the <=52% Namco Go-Go ceiling.
+    """
+    if num_measures < 8:
+        return list(ml_ranges) if ml_ranges else list(audio_ranges)
+
+    min_len = 6 if (num_measures >= 140 or bpm >= 175.0) else 4
+    max_gogo_bars = max(min_len, int(0.52 * num_measures))
+
+    # Build normalized per-bar energy [0..1] from measure_energies (preferred) or bar_rms
+    bar_energy: Optional[np.ndarray] = None
+    if measure_energies and len(measure_energies) >= num_measures:
+        bar_energy = np.asarray(measure_energies[:num_measures], dtype=np.float32)
+    elif bar_rms is not None and len(bar_rms) >= num_measures:
+        max_r = float(np.max(bar_rms[:num_measures]))
+        if max_r > 1e-6:
+            bar_energy = (bar_rms[:num_measures].astype(np.float32) / max_r)
+
+    m_probs: Optional[np.ndarray] = None
+    if gogo_probs is not None and len(gogo_probs) >= num_measures * ticks_per_meas:
+        m_probs = np.array(
+            [float(np.mean(gogo_probs[m * ticks_per_meas : (m + 1) * ticks_per_meas])) for m in range(num_measures)],
+            dtype=np.float32,
+        )
+
+    def _merge_and_cap(spans: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+        valid = sorted((max(0, s), min(num_measures - 1, e)) for s, e in spans if e >= s)
+        merged_out: List[Tuple[int, int]] = []
+        for s, e in valid:
+            if merged_out and s <= merged_out[-1][1] + 2:
+                merged_out[-1] = (merged_out[-1][0], max(merged_out[-1][1], e))
+            else:
+                merged_out.append((s, e))
+        return merged_out
+
+    if not ml_ranges:
+        if not audio_ranges:
+            return []
+        out_fb: List[Tuple[int, int]] = []
+        used = 0
+        for a_s, a_e in sorted(audio_ranges):
+            snapped = _snap_gogo_span_to_4bars(a_s, a_e, num_measures, bar_energy, min_len=min_len)
+            if snapped is None:
+                continue
+            s, e = snapped
+            span_len = e - s + 1
+            if used + span_len > max_gogo_bars:
+                rem = max_gogo_bars - used
+                if rem < min_len:
+                    break
+                trim_len = (rem // 4) * 4 if (num_measures >= 24 and rem >= 4) else rem
+                if trim_len < min_len:
+                    break
+                e = s + trim_len - 1
+                span_len = e - s + 1
+            out_fb.append((s, e))
+            used += span_len
+        return _merge_and_cap(out_fb)
+
+    if not audio_ranges:
+        return list(ml_ranges)
+
+    fused = _merge_and_cap(ml_ranges)
+    ml_bars = sum(e - s + 1 for s, e in fused)
+    ml_share = ml_bars / float(num_measures)
+    under_covered = (num_measures >= 24) and (ml_share < 0.18)
+
+    # First: if under-covered (<18%) and an audio chorus extends a truncated overlapping ML span,
+    # complete that chorus in clean 4-bar chunks within the audio chorus boundary.
+    if under_covered:
+        for idx_f, (ms, me) in enumerate(list(fused)):
+            for a_s, a_e in audio_ranges:
+                ov = min(me, a_e) - max(ms, a_s) + 1
+                if ov <= 0:
+                    continue
+                if (a_e - a_s + 1) >= (me - ms + 1) + 4:
+                    cand_s = min(ms, a_s)
+                    cand_e = max(me, a_e)
+                    snapped = _snap_gogo_span_to_4bars(cand_s, cand_e, num_measures, bar_energy, min_len=min_len)
+                    if snapped is None:
+                        continue
+                    ns, ne = snapped
+                    delta = (ne - ns + 1) - (me - ms + 1)
+                    if delta > 0 and (ml_bars + delta) <= max_gogo_bars:
+                        fused[idx_f] = (ns, ne)
+                        ml_bars += delta
+                        ms, me = ns, ne
+        fused = _merge_and_cap(fused)
+        ml_bars = sum(e - s + 1 for s, e in fused)
+        ml_share = ml_bars / float(num_measures)
+        under_covered = (num_measures >= 24) and (ml_share < 0.18)
+
+    # Second: evaluate non-overlapping audio chorus spans that ML missed completely
+    occupied = np.zeros(num_measures, dtype=np.bool_)
+    for ms, me in fused:
+        occupied[max(0, ms - 2) : min(num_measures, me + 3)] = True
+
+    scored_cands: List[Tuple[float, int, int]] = []
+    min_extra_len = min_len if under_covered else max(min_len, 8 if num_measures >= 48 else 4)
+    for a_s, a_e in audio_ranges:
+        a_s_c = max(0, a_s)
+        a_e_c = min(num_measures - 1, a_e)
+        if a_e_c < a_s_c:
+            continue
+        # Skip if already substantially covered by ML
+        raw_ov = sum(1 for m in range(a_s_c, a_e_c + 1) if any(ms <= m <= me for ms, me in fused))
+        if raw_ov >= 0.35 * (a_e_c - a_s_c + 1):
+            continue
+        # Extract largest contiguous uncovered piece
+        cur_s = -1
+        best_seg: Optional[Tuple[int, int]] = None
+        for m in range(a_s_c, a_e_c + 1):
+            if not occupied[m]:
+                if cur_s < 0:
+                    cur_s = m
+            else:
+                if cur_s >= 0:
+                    if best_seg is None or (m - cur_s) > (best_seg[1] - best_seg[0] + 1):
+                        best_seg = (cur_s, m - 1)
+                    cur_s = -1
+        if cur_s >= 0:
+            if best_seg is None or (a_e_c - cur_s + 1) > (best_seg[1] - best_seg[0] + 1):
+                best_seg = (cur_s, a_e_c)
+        if best_seg is None:
+            continue
+        snapped = _snap_gogo_span_to_4bars(best_seg[0], best_seg[1], num_measures, bar_energy, min_len=min_extra_len)
+        if snapped is None:
+            continue
+        cs, ce = snapped
+        # Ensure snapping didn't collide with existing spans
+        if any(not (ce < ms - 1 or cs > me + 1) for ms, me in fused):
+            continue
+        mean_eng = float(np.mean(bar_energy[cs : ce + 1])) if bar_energy is not None else 0.75
+        mean_prob = float(np.mean(m_probs[cs : ce + 1])) if m_probs is not None else 0.35
+        if under_covered:
+            if mean_eng < 0.45:
+                continue
+        else:
+            # High-confidence gate when ML already has >=18% Go-Go share
+            if not (mean_eng >= 0.65 and (mean_prob >= 0.25 or mean_eng >= 0.78)):
+                continue
+        score = 1.2 * mean_prob + 1.0 * mean_eng + 0.01 * (ce - cs + 1)
+        scored_cands.append((score, cs, ce))
+
+    scored_cands.sort(reverse=True)
+    for _, cs, ce in scored_cands:
+        if ml_bars >= max_gogo_bars:
+            break
+        span_len = ce - cs + 1
+        if ml_bars + span_len > max_gogo_bars:
+            rem = max_gogo_bars - ml_bars
+            trim_len = (rem // 4) * 4 if (num_measures >= 24 and rem >= 4) else rem
+            if trim_len < min_len:
+                continue
+            ce = cs + trim_len - 1
+            span_len = ce - cs + 1
+        # Verify no collision with previously added candidates
+        if any(not (ce < ms - 1 or cs > me + 1) for ms, me in fused):
+            continue
+        fused.append((cs, ce))
+        ml_bars += span_len
+
+    return _merge_and_cap(fused)
 
 
 def _resolve_genre_id(genre: str) -> int:
@@ -479,12 +689,23 @@ def generate_tja_ml(
     analysis: AnalysisResult,
     config: ChartConfig,
     model_path: Optional[Path] = None,
-    temperature: float = 0.80,
-    top_p: float = 0.90,
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
 ) -> Tuple[str, List[CourseStats]]:
     """Generate a full multi-difficulty OpenTaiko / TJAPlayer3 .tja file via TaikoChartTransformer."""
     model, device = load_ml_model(model_path or getattr(config, "ml_model_path", None))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    c_prof = get_creativity_profile(getattr(config, "creativity", "Balanced"))
+    eff_temperature = (
+        float(temperature)
+        if temperature is not None
+        else (
+            float(config.ml_temperature)
+            if config.ml_temperature is not None
+            else c_prof.ml_temperature
+        )
+    )
+    eff_top_p = float(top_p) if top_p is not None else c_prof.ml_top_p
 
     requested = list(config.difficulties)
     if config.include_edit_course and "Edit" not in requested:
@@ -528,9 +749,17 @@ def generate_tja_ml(
     )
     dom_bpm = _dominant_bpm(analysis)
     if config.enable_gogo_time:
-        gogo_ranges = _gogo_probs_to_ranges(gogo_probs, num_measures, ticks_per_meas, bar_rms=bar_rms, bpm=dom_bpm)
-        if not gogo_ranges and analysis.gogo_ranges:
-            gogo_ranges = list(analysis.gogo_ranges)
+        ml_gogo_ranges = _gogo_probs_to_ranges(gogo_probs, num_measures, ticks_per_meas, bar_rms=bar_rms, bpm=dom_bpm)
+        gogo_ranges = _fuse_gogo_ranges(
+            ml_ranges=ml_gogo_ranges,
+            audio_ranges=list(analysis.gogo_ranges or []),
+            num_measures=num_measures,
+            gogo_probs=gogo_probs,
+            bar_rms=bar_rms,
+            measure_energies=analysis.measure_energies,
+            ticks_per_meas=ticks_per_meas,
+            bpm=dom_bpm,
+        )
     else:
         gogo_ranges = []
 
@@ -581,17 +810,22 @@ def generate_tja_ml(
             course_id=course_ids,
             level=levels,
             genre_id=genre_ids,
-            temperature=temperature,
-            top_p=top_p,
+            temperature=eff_temperature,
+            top_p=eff_top_p,
             density_bias=density_bias,
             big_note_bias=big_note_bias,
             roll_bias=roll_bias,
             allow_48th_ticks=False,
             gogo_tick_mask=gogo_tick_t,
+            creativity=c_prof.name,
             seed=seed,
         )
 
     gen_np = gen_tokens.cpu().numpy()  # [B, T]
+    course_levels_map = {
+        diff_name: int(levels[b_idx].item())
+        for b_idx, diff_name in enumerate(ordered_difficulties)
+    }
     polished_map: Dict[str, np.ndarray] = {}
     for b_idx, diff_name in enumerate(ordered_difficulties):
         polished_map[diff_name] = _polish_ml_course_tokens(
@@ -603,6 +837,7 @@ def generate_tja_ml(
             config=config,
             ticks_per_meas=ticks_per_meas,
             bpm=dom_bpm,
+            course_level=course_levels_map[diff_name],
         )
 
     polished_map = _reconcile_ml_course_suite(
@@ -614,6 +849,7 @@ def generate_tja_ml(
         config=config,
         ticks_per_meas=ticks_per_meas,
         bpm=dom_bpm,
+        course_levels=course_levels_map,
     )
 
     return assemble_tja_from_tokens(

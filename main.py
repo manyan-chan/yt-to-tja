@@ -16,6 +16,7 @@ from typing import List, Optional
 from yt_to_tja.config import (
     ALL_DIFFICULTY_ORDER,
     CHART_STYLES,
+    CREATIVITY_LEVELS,
     ChartConfig,
     DEFAULT_OPENTAIKO_SONGS_DIR,
     DIFFICULTY_ORDER,
@@ -64,6 +65,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Charting style: 'Arcade Fun', 'ML Transformer' (neural model trained on Namco charts), 'Stream Heavy', or 'Strict Spectral' (default: 'Arcade Fun').",
     )
     parser.add_argument(
+        "--creativity",
+        type=str,
+        choices=list(CREATIVITY_LEVELS),
+        default="Balanced",
+        help="Unified creativity preset for ML & procedural generators: 'Safe', 'Balanced' (default), or 'Creative'.",
+    )
+    parser.add_argument(
         "--ml-model",
         type=Path,
         default=None,
@@ -72,8 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ml-temperature",
         type=float,
-        default=0.80,
-        help="Sampling temperature for 'ML Transformer' style (lower = safer, higher = more varied; default: 0.80).",
+        default=None,
+        help="Optional explicit sampling temperature override for 'ML Transformer' (default: controlled by --creativity preset).",
     )
     parser.add_argument(
         "--stem-mode",
@@ -184,6 +192,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     config = ChartConfig(
         difficulties=list(args.difficulties),
         chart_style=args.style,
+        creativity=args.creativity,
         stem_mode=args.stem_mode,
         enable_gogo_time=not args.no_gogo,
         sensitivity=max(0.0, min(1.0, args.sensitivity)),
@@ -193,7 +202,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         offset_adjust_sec=args.offset_adjust,
         genre=args.genre,
         ml_model_path=args.ml_model,
-        ml_temperature=max(0.0, min(2.0, args.ml_temperature)),
+        ml_temperature=(
+            max(0.0, min(2.0, args.ml_temperature))
+            if args.ml_temperature is not None
+            else None
+        ),
     )
 
     resolved_install_dir: Optional[Path] = None
@@ -227,7 +240,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("\n=== YT-to-TJA Conversion Complete ===")
     print(f"  Title:       {result.metadata.title}")
     print(f"  Artist:      {result.metadata.artist}")
-    print(f"  Style:       {config.chart_style} (Go-Go Time: {'ON' if config.enable_gogo_time else 'OFF'})")
+    print(f"  Style:       {config.chart_style} (Creativity: {config.creativity}, Go-Go Time: {'ON' if config.enable_gogo_time else 'OFF'})")
     print(f"  Stems:       {result.analysis.stem_backend.upper()} (requested: {config.stem_mode})")
     print(f"  Duration:    {result.analysis.duration_sec:.2f}s")
     print(f"  BPM:         {result.analysis.bpm:.2f}")

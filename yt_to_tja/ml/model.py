@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from yt_to_tja.config import get_creativity_profile
 from yt_to_tja.ml import (
     AUDIO_FEAT_DIM,
     MAX_LEVEL,
@@ -437,6 +438,7 @@ class TaikoChartTransformer(nn.Module):
         allow_48th_ticks: bool = False,
         ergonomic_constraints: bool = True,
         gogo_tick_mask: Optional[torch.Tensor] = None,
+        creativity: str = "Balanced",
         seed: Optional[int] = 42,
     ) -> torch.Tensor:
         """Batched KV-cached autoregressive generation with legal-roll and Taiko ergonomic constraints.
@@ -447,6 +449,7 @@ class TaikoChartTransformer(nn.Module):
         B, T, D = enc_out.shape
         device = enc_out.device
         kv_window = self.cfg.max_train_len
+        c_prof = get_creativity_profile(creativity)
 
         cond = self.build_cond(course_id, level, genre_id)  # [B, 1, D]
         caches: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = [
@@ -511,15 +514,17 @@ class TaikoChartTransformer(nn.Module):
                         diffs += 1
                 elif x1 != x2:
                     return False
-            return hits >= 4 and diffs <= max(1, int(hits * 0.14))
+            return hits >= 4 and diffs <= max(1, int(hits * 0.25))
 
         # 48th-only sub-ticks not part of straight 16ths (0,3,6,9) or 24th triplets (0,2,4,6,8,10)
         odd_48th_ticks = {1, 5, 7, 11}
         neg_inf = -1e9
+        total_bars = max(1, T // 48)
 
         for t in range(T):
             pos_in_bar = t % 48
             cur_bar_idx = t // 48
+            in_late_section = cur_bar_idx >= int(0.75 * total_bars)
             if ergonomic_constraints and t > 0 and pos_in_bar == 0:
                 for b in range(B):
                     if len(cur_bar[b]) == 48:
@@ -536,7 +541,7 @@ class TaikoChartTransformer(nn.Module):
                     has_hits = any(1 <= tk <= 4 for tk in last_b)
                     if not has_hits:
                         continue
-                    # Detect 1-bar loop streak (exact or near-identical >=86% hit match)
+                    # Detect 1-bar loop streak (exact or near-identical hit match)
                     streak1 = 1
                     for k in range(len(bars) - 2, max(-1, len(bars) - 9), -1):
                         if _bars_similar(bars[k], last_b):
@@ -551,23 +556,60 @@ class TaikoChartTransformer(nn.Module):
                         while idx_k >= 1 and _bars_similar(bars[idx_k], bars[-1]) and _bars_similar(bars[idx_k - 1], bars[-2]):
                             streak2 += 1
                             idx_k -= 2
+                    # Detect alternating anchor-bar lock (A-X-C-X-A-X where every 2nd bar X repeats)
+                    alt_anchor = 0
+                    if len(bars) >= 4 and any(1 <= tk <= 4 for tk in bars[-2]) and _bars_similar(bars[-2], bars[-4]):
+                        alt_anchor = 2
+                        idx_k = len(bars) - 6
+                        while idx_k >= 0 and _bars_similar(bars[idx_k], bars[-2]):
+                            alt_anchor += 1
+                            idx_k -= 2
+                    # Detect 4-bar phrase loop (A-B-C-D repeating across consecutive 4-bar blocks)
+                    streak4 = False
+                    if (
+                        len(bars) >= 8
+                        and any(1 <= tk <= 4 for tk in bars[-4])
+                        and _bars_similar(bars[-1], bars[-5])
+                        and _bars_similar(bars[-2], bars[-6])
+                        and _bars_similar(bars[-3], bars[-7])
+                    ):
+                        streak4 = True
 
-                    thresh = max_bar_repeats[cid]
+                    in_gogo_bar = bool(gogo_cpu is not None and gogo_cpu[t])
+                    verse_loop_mult = 1.0 if in_gogo_bar else c_prof.verse_anti_loop_scale
+                    is_mid_verse_lower = (not in_gogo_bar) and (cid <= 2)
+                    thresh = (
+                        max(2, max_bar_repeats[cid] - 1)
+                        if (in_late_section or ((not in_gogo_bar) and c_prof.name == "Creative"))
+                        else max_bar_repeats[cid]
+                    )
                     if streak1 >= thresh + 1:
-                        # Genuinely stuck 4+ identical bar loop -> gently vary
+                        # Genuinely stuck identical bar loop -> strongly vary
                         rep_ref_bar[b] = last_b
-                        rep_penalty[b] = min(2.2, 0.9 + 0.40 * (streak1 - thresh))
+                        rep_penalty[b] = min(2.6, (1.0 + 0.45 * (streak1 - thresh)) * verse_loop_mult)
+                        rep_tail_only[b] = False
+                    elif streak4:
+                        # 4-bar phrase already repeated twice -> vary the upcoming bar away from bars[-4]
+                        rep_ref_bar[b] = bars[-4]
+                        full_bar_s4 = in_late_section or (not in_gogo_bar and (is_mid_verse_lower or c_prof.name == "Creative"))
+                        base_p4 = 1.9 if in_late_section else (1.55 if full_bar_s4 else 1.4)
+                        rep_penalty[b] = min(2.6, base_p4 * verse_loop_mult)
+                        rep_tail_only[b] = not full_bar_s4
+                    elif alt_anchor >= (2 if (in_late_section or (is_mid_verse_lower and c_prof.name != "Safe") or ((not in_gogo_bar) and c_prof.name == "Creative")) else 3):
+                        # Every-2nd-bar anchor repeat (outro OR mid-song verses) -> vary full bar
+                        rep_ref_bar[b] = bars[-2]
+                        rep_penalty[b] = min(2.6, (1.2 + 0.45 * (alt_anchor - 1)) * verse_loop_mult)
                         rep_tail_only[b] = False
                     elif streak1 == thresh and (cur_bar_idx % 4 == 3):
                         # Natural A-A-A-B turnaround: keep beats 1-2 cohesive, invite cadence fill on beats 3-4
                         rep_ref_bar[b] = last_b
-                        rep_penalty[b] = 1.15
+                        rep_penalty[b] = min(2.0, 1.25 * verse_loop_mult)
                         rep_tail_only[b] = True
-                    elif streak2 >= 3:
-                        # 6+ bar A-B-A-B-A-B lock-in -> invite turnaround on beats 3-4
+                    elif streak2 >= (2 if (in_late_section or ((not in_gogo_bar) and c_prof.name == "Creative")) else 3):
+                        # 4-bar (late outro / Creative verse) or 6+ bar A-B-A-B lock-in -> vary away from bars[-2]
                         rep_ref_bar[b] = bars[-2]
-                        rep_penalty[b] = min(2.0, 0.95 + 0.40 * (streak2 - 2))
-                        rep_tail_only[b] = True
+                        rep_penalty[b] = min(2.4, (1.05 + 0.40 * max(0, streak2 - 2)) * verse_loop_mult)
+                        rep_tail_only[b] = not (in_late_section or ((not in_gogo_bar) and c_prof.name == "Creative"))
 
             x = enc_out[:, t : t + 1, :] + self.tok_emb(prev_tok).unsqueeze(1) + cond
             for li, blk in enumerate(self.dec_blocks):
@@ -658,23 +700,44 @@ class TaikoChartTransformer(nn.Module):
                                 logits[b, same_toks[0]] -= 1.2
                                 logits[b, same_toks[1]] -= 1.2
 
-                        # 2. Hard 16th-note single-color & 3-note max cluster discipline + rhythmic contrast
+                        # 2. Hard 16th-note <=3-note cluster discipline + mixed-color combos (112/221/121) on Lv7+ / Go-Go / turnarounds
                         if cid == 2:
                             if gap == 3:
                                 if run16_len[b] >= 3:
                                     logits[b, TOK_DON : TOK_BIG_KA + 1] = neg_inf
                                 elif last_color[b] != -1:
-                                    opp_toks = (TOK_KA, TOK_BIG_KA) if last_color[b] == 0 else (TOK_DON, TOK_BIG_DON)
-                                    logits[b, opp_toks[0]] = neg_inf
-                                    logits[b, opp_toks[1]] = neg_inf
-                                    # Encourage crisp 3-note single-color 16th bursts (111 / 222) in Go-Go
-                                    # and on phrase turnaround bars for authentic Namco Hard texture
+                                    lvl_h = int(lvl_cpu[b])
                                     in_gg_h = bool(gogo_cpu is not None and gogo_cpu[t])
                                     is_turn_h = (cur_bar_idx % 4 == 3) and (pos_in_bar >= 24)
-                                    if (in_gg_h or is_turn_h) and tib % 3 == 0 and run16_len[b] in (1, 2):
-                                        same_tk = TOK_DON if last_color[b] == 0 else TOK_KA
-                                        if float(logits[b, same_tk].item()) > float(logits[b, TOK_EMPTY].item()) - 1.35:
-                                            logits[b, same_tk] += 0.50 if run16_len[b] == 2 else 0.30
+                                    opp_toks = (TOK_KA, TOK_BIG_KA) if last_color[b] == 0 else (TOK_DON, TOK_BIG_DON)
+                                    same_tk = TOK_DON if last_color[b] == 0 else TOK_KA
+                                    allow_mixed_h = (
+                                        (lvl_h >= c_prof.hard_mixed_min_level)
+                                        or (c_prof.name == "Balanced" and lvl_h >= 6 and (in_gg_h or is_turn_h))
+                                    )
+                                    if allow_mixed_h:
+                                        # Never allow Big Notes mid-16th cluster; scale mixed 112/221/121 invite by Creativity preset
+                                        logits[b, opp_toks[1]] = neg_inf
+                                        if run16_len[b] == 1:
+                                            pen_2nd = 1.05 if c_prof.name == "Safe" else (0.45 if c_prof.name == "Creative" else 0.70)
+                                            logits[b, opp_toks[0]] -= pen_2nd
+                                        elif run16_len[b] == 2 and (in_gg_h or is_turn_h or c_prof.name == "Creative"):
+                                            if float(logits[b, opp_toks[0]].item()) > float(logits[b, TOK_EMPTY].item()) - 1.6:
+                                                mix_3rd = 0.15 if c_prof.name == "Safe" else (0.45 if c_prof.name == "Creative" else 0.35)
+                                                logits[b, opp_toks[0]] += mix_3rd
+                                        if (in_gg_h or is_turn_h) and tib % 3 == 0 and run16_len[b] in (1, 2):
+                                            best_h_l = float(max(logits[b, same_tk].item(), logits[b, opp_toks[0]].item()))
+                                            if best_h_l > float(logits[b, TOK_EMPTY].item()) - 1.35:
+                                                boost_h = 0.50 if run16_len[b] == 2 else 0.30
+                                                logits[b, same_tk] += boost_h
+                                                if run16_len[b] == 2:
+                                                    logits[b, opp_toks[0]] += boost_h
+                                    else:
+                                        logits[b, opp_toks[0]] = neg_inf
+                                        logits[b, opp_toks[1]] = neg_inf
+                                        if (in_gg_h or is_turn_h) and tib % 3 == 0 and run16_len[b] in (1, 2):
+                                            if float(logits[b, same_tk].item()) > float(logits[b, TOK_EMPTY].item()) - 1.35:
+                                                logits[b, same_tk] += 0.50 if run16_len[b] == 2 else 0.30
 
                             # 2a. Hard breathing cadences & anti-dull-8th-chain phrasing:
                             #     Prevents 40-bar relentless 8th-note marathons; invites clean phrase-end
@@ -734,7 +797,7 @@ class TaikoChartTransformer(nn.Module):
                                 # Encourage mixed-color 2-2 / 2-1-2 / 1-3-1 chunking without breaking same-color pairs
                                 if rl >= 3 and last_color[b] != -1 and same_color_chain[b] == 3:
                                     opp_tk = TOK_KA if last_color[b] == 0 else TOK_DON
-                                    logits[b, opp_tk] += 0.65
+                                    logits[b, opp_tk] += 0.65 * c_prof.oni_motif_variation
 
                         # 3. Prevent Big Notes buried inside running 8th/16th streams on Hard/Oni/Edit
                         if cid >= 2 and pos_in_bar != 0 and gap <= 6:

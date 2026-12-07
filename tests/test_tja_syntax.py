@@ -1888,6 +1888,150 @@ def test_procedural_hard_stamina_chain_cap_and_barline_cluster_dechaining():
     assert by_name["Hard Phrase Breathing Room (Max <1.5b Streak)"].passed, by_name["Hard Phrase Breathing Room (Max <1.5b Streak)"]
 
 
+def test_intro_phase_jump_bpmchange_bridges_half_beat_pause():
+    """Verify _detect_intro_phase_jump_bpm_change bridges a half-beat breath pause before drum drop
+    while ignoring constant-phase and soft legato intros."""
+    import numpy as np
+    from yt_to_tja.analyzer import _detect_intro_phase_jump_bpm_change
+
+    sr, hop = 22050, 256
+    frame_dur = hop / float(sr)
+    dur = 60.0
+    n_f = int(round(dur / frame_dur))
+    times = np.arange(n_f, dtype=np.float64) * frame_dur
+    bpm = 140.0
+    beat_dur = 60.0 / bpm
+
+    def _pulse(beat_times: np.ndarray, amp_arr: np.ndarray) -> np.ndarray:
+        env = np.zeros(n_f, dtype=np.float64)
+        for bt, a in zip(beat_times, amp_arr):
+            idx = int(round(bt / frame_dur))
+            if 0 <= idx < n_f:
+                env[idx] = max(env[idx], a)
+        return env
+
+    # Case 1: Crisp 140 BPM acoustic intro [0.85..11.2s] -> half-beat (+0.214s) breath pause -> 140 BPM rock [13.06..59s]
+    intro_bt = np.arange(0.85, 11.2, beat_dur)
+    main_bt = np.arange(0.85 + 7 * 4 * beat_dur + 0.5 * beat_dur, dur - 0.5, beat_dur)
+    all_bt = np.concatenate([intro_bt, main_bt])
+    all_w = np.concatenate([np.full(len(intro_bt), 0.70), np.full(len(main_bt), 1.0)])
+    full_n = _pulse(all_bt, all_w)
+    perc_n = _pulse(main_bt, np.ones(len(main_bt)))
+    tempo_env = 0.60 * perc_n + 0.40 * full_n
+    rms = np.where(times < 12.2, 0.55, 0.85)
+
+    res = _detect_intro_phase_jump_bpm_change(tempo_env, full_n, perc_n, rms, sr, hop, bpm, dur)
+    assert res is not None, "Expected phase-jump bridge for 0.5-beat breath pause before drum drop"
+    bpm_main, intro_origin, bpm_changes, mstarts, total_m, _ = res
+    assert 139.0 <= bpm_main <= 141.0
+    assert len(bpm_changes) == 2, f"Expected single bridge measure + return #BPMCHANGE, got {bpm_changes}"
+    m_bridge, m_main = sorted(bpm_changes.keys())
+    assert m_main == m_bridge + 1
+    assert abs(bpm_changes[m_main] - bpm_main) < 0.05
+    # Main section start must land squarely on main_bt's phase!
+    t_main = mstarts[m_main]
+    main_phase_err = abs(((t_main - main_bt[0] + 0.5 * beat_dur) % beat_dur) - 0.5 * beat_dur)
+    assert main_phase_err < 0.045, f"Main phase missed after bridge: err={main_phase_err:.4f}s"
+    # Intro start must align with intro phase!
+    intro_phase_err = abs(((intro_origin - intro_bt[0] + 0.5 * beat_dur) % beat_dur) - 0.5 * beat_dur)
+    assert intro_phase_err < 0.045, f"Intro phase missed: err={intro_phase_err:.4f}s"
+
+    # Case 2: Constant-phase 140 BPM track -> MUST return None!
+    const_bt = np.arange(0.85, dur - 0.5, beat_dur)
+    full_const = _pulse(const_bt, np.ones_like(const_bt))
+    perc_const = _pulse(const_bt[const_bt >= 12.5], np.ones(int(np.sum(const_bt >= 12.5))))
+    tempo_const = 0.60 * perc_const + 0.40 * full_const
+    assert _detect_intro_phase_jump_bpm_change(tempo_const, full_const, perc_const, rms, sr, hop, bpm, dur) is None
+
+
+def test_waveform_attack_phase_refinement():
+    """Verify _refine_phase_with_waveform_attack corrects an early onset-lagged phi onto crisp 5ms transients."""
+    import numpy as np
+    from yt_to_tja.analyzer import _compute_waveform_attack_env, _refine_phase_with_waveform_attack
+
+    sr = 22050
+    dur = 20.0
+    bpm = 140.0
+    beat_dur = 60.0 / bpm
+    y = np.zeros(int(sr * dur), dtype=np.float32)
+    true_phi = 0.225
+    # Crisp 20ms percussive bursts placed directly at true_phi + k * beat_dur
+    burst_len = int(0.020 * sr)
+    t_b = np.arange(burst_len, dtype=np.float32) / float(sr)
+    burst = np.exp(-t_b / 0.008) * np.sin(2.0 * np.pi * 180.0 * t_b)
+    for bt in np.arange(true_phi, dur - 0.5, beat_dur):
+        idx = int(round(bt * sr))
+        if idx + burst_len <= len(y):
+            y[idx : idx + burst_len] += burst
+
+    att_env, att_dt = _compute_waveform_attack_env(y, sr)
+    # Simulate ONSET_LATENCY_COMP_SEC pushing phi ~22ms too early
+    early_phi = (true_phi - 0.022) % beat_dur
+    refined_phi, delta = _refine_phase_with_waveform_attack(att_env, att_dt, bpm, early_phi)
+    err = abs(((refined_phi - true_phi + 0.5 * beat_dur) % beat_dur) - 0.5 * beat_dur)
+    assert delta > 0.015, f"Expected positive correction toward true attack, got delta={delta:.4f}s"
+    assert err < 0.006, f"Expected refined phase within 6ms of true attack, got err={err:.4f}s"
+
+
+def test_live_rubato_beat_grid_tracks_ritardando_and_skips_constant_bpm():
+    """Verify _detect_live_rubato_beat_grid tracks >6% orchestral tempo swings and never fires on constant BPM."""
+    import numpy as np
+    from scipy.ndimage import gaussian_filter1d
+    from yt_to_tja.analyzer import _detect_live_rubato_beat_grid
+
+    sr, hop = 22050, 256
+    frame_dur = hop / float(sr)
+    dur = 180.0
+    n_f = int(round(dur / frame_dur))
+
+    def _pulse(beat_times: np.ndarray) -> np.ndarray:
+        env = np.zeros(n_f, dtype=np.float64)
+        for bt in beat_times:
+            idx = int(round(bt / frame_dur))
+            if 0 <= idx < n_f:
+                env[idx] = 1.0
+        return gaussian_filter1d(env, sigma=0.85)
+
+    # Case 1: Live rubato curve sweeping 164 -> 154 -> 166 BPM over 180s
+    t = 0.75
+    true_beats = []
+    while t < dur - 0.5:
+        true_beats.append(t)
+        frac = t / dur
+        local_bpm = 164.0 if frac < 0.25 else (154.0 if frac < 0.72 else 166.0)
+        t += 60.0 / local_bpm
+    true_beats_arr = np.array(true_beats, dtype=np.float64)
+    env_rub = _pulse(true_beats_arr)
+    m_dur_0 = 4.0 * (60.0 / 164.0)
+    const_starts = [0.75 + m * m_dur_0 for m in range(int(dur / m_dur_0))]
+
+    res = _detect_live_rubato_beat_grid(env_rub, sr, hop, 164.0, const_starts, {}, dur)
+    assert res is not None, "Expected _detect_live_rubato_beat_grid to track 164->150->166 BPM swing"
+    init_bpm, bpm_changes, new_starts, _ = res
+    assert len(bpm_changes) >= 2
+    assert any(v < 156.0 for v in bpm_changes.values()), f"Expected slow bridge <=156 BPM, got {bpm_changes}"
+
+    # Verify tracked beats stay within 45ms median error against ground truth
+    grid_beats = []
+    cb = init_bpm
+    for m, ms_t in enumerate(new_starts):
+        if m in bpm_changes:
+            cb = bpm_changes[m]
+        for k in range(4):
+            bt_k = ms_t + k * (60.0 / cb)
+            if 2.0 <= bt_k <= dur - 2.0:
+                grid_beats.append(bt_k)
+    med_abs = float(np.median([np.min(np.abs(true_beats_arr - gb)) for gb in grid_beats]))
+    assert med_abs < 0.045, f"Rubato grid median error too high: {med_abs:.4f}s"
+
+    # Case 2: Constant 164 BPM track -> MUST return None!
+    const_bt = np.arange(0.75, dur - 0.5, 60.0 / 164.0)
+    env_const = _pulse(const_bt)
+    assert _detect_live_rubato_beat_grid(env_const, sr, hop, 164.0, const_starts, {}, dur) is None
+
+
+
+
 
 
 

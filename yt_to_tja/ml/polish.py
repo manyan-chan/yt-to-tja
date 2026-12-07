@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from yt_to_tja.config import ChartConfig
+from yt_to_tja.config import ChartConfig, get_creativity_profile
 from yt_to_tja.ml import (
     TOK_BALLOON_START,
     TOK_BIG_DON,
@@ -401,15 +401,17 @@ def _apply_audio_phrase_symmetry(
     audio_feats_np: np.ndarray,
     gogo_ranges: List[Tuple[int, int]],
     ticks_per_meas: int = 48,
+    creativity: str = "Safe",
 ) -> None:
     """Preserve intentional 4-bar (A1-A2-A3-B) & repeated chorus motifs when audio self-similarity is high.
 
-    Requires strict 4-beat x 48-mel cosine similarity (>= 0.92 mean, >= 0.88 min) AND matching
-    8th-note onset-flux and high-vs-low timbre contours so dense tracks with different melodies or
-    drum fills never get template-stamped. Copies full Don/Ka colors only on genuinely identical
-    chorus repeats (>= 0.95 mean, >= 0.92 min Mel + tight flux/timbre match); otherwise copies
-    rhythm positions while preserving the target bar's own audio-driven Don/Ka colors.
+    Keeps Go-Go chorus hooks intact across all creativity modes while relaxing non-Go-Go verse
+    copying according to `creativity`:
+      - `Safe`: tight symmetry in both choruses and verses.
+      - `Balanced`: chorus hooks stay full-color; non-Go-Go verses copy rhythm skeleton only (no verbatim color stamping).
+      - `Creative`: chorus hooks stay intact; disables intra-verse A-A-A and cross-verse verbatim copying.
     """
+    c_prof = get_creativity_profile(creativity)
     T = len(out)
     n_ticks = num_measures * ticks_per_meas
     if (
@@ -520,11 +522,18 @@ def _apply_audio_phrase_symmetry(
         out[s_dst : s_dst + ticks_per_meas] = new_bar
 
     # 1. Cross-phrase 4-bar & chorus symmetry: anchor bars 0..2, keep bar 3 as turnaround
-    safe_end_m = num_measures - 4  # Never touch the finale 4-bar phrase
+    #    Skip late outro bars so endings develop organically instead of repeating verbatim.
+    last_gg_end = max((e for _, e in gogo_ranges), default=-1)
+    outro_start_m = max(int(0.78 * num_measures), last_gg_end + 1 if last_gg_end >= 0 else 0)
+    safe_end_m = min(num_measures - 4, outro_start_m) if num_measures >= 24 else (num_measures - 4)
     for m in range(4, safe_end_m, 4):
         if any(_bar_has_roll_or_adj(m + k) for k in range(3)):
             continue
         cur_gogo = tuple((m + k) in gogo_set for k in range(3))
+        is_gogo_phrase = any(cur_gogo)
+        # In Creative mode, skip cross-phrase verse copying while preserving Go-Go chorus hooks
+        if (not is_gogo_phrase) and c_prof.verse_symmetry_mode == "off":
+            continue
         cur_rms = float(np.mean(bar_rms[m : m + 3]))
         if cur_rms < 1e-4:
             continue
@@ -533,6 +542,9 @@ def _apply_audio_phrase_symmetry(
         best_score = -1.0
         best_full_color = False
         for r in range(0, m - 3, 4):
+            # Avoid stamping consecutive identical 4-bar verse blocks in the second half of the song
+            if r >= m - 4 and m >= (num_measures // 2) and not any(cur_gogo):
+                continue
             # Require matching Go-Go state across bars 0..2 so chorus lift is never diluted
             if tuple((r + k) in gogo_set for k in range(3)) != cur_gogo:
                 continue
@@ -580,8 +592,10 @@ def _apply_audio_phrase_symmetry(
                 )
 
         if best_r >= 0:
+            # In Balanced mode, keep chorus hooks full-color while copying rhythm skeleton only in non-Go-Go verses
+            use_full_color = best_full_color if (is_gogo_phrase or c_prof.verse_symmetry_mode == "tight") else False
             for k in range(3):
-                _copy_bar_from_orig(best_r + k, m + k, copy_colors=best_full_color)
+                _copy_bar_from_orig(best_r + k, m + k, copy_colors=use_full_color)
 
     # 2. Intra-phrase A-A-A-B lock when audio bars 0, 1, 2 are genuinely near-identical (leave bar 3 as B turnaround)
     for m in range(0, safe_end_m, 4):
@@ -589,9 +603,13 @@ def _apply_audio_phrase_symmetry(
             continue
         if len({(m + k) in gogo_set for k in range(3)}) != 1:
             continue
+        is_gogo_intra = (m in gogo_set)
+        if (not is_gogo_intra) and (not c_prof.allow_intra_verse_aaa):
+            continue
         s1 = float(sim[m + 1, m])
         s2 = float(sim[m + 2, m])
-        if min(s1, s2) < 0.94:
+        min_intra_sim = 0.94 if (is_gogo_intra or c_prof.verse_symmetry_mode == "tight") else 0.955
+        if min(s1, s2) < min_intra_sim:
             continue
         if _bar_hits(m) < 2 or _bar_hits(m + 1) < 2 or _bar_hits(m + 2) < 2:
             continue
@@ -603,7 +621,8 @@ def _apply_audio_phrase_symmetry(
         if has_timbre and (min(tc1, tc2) < 0.60 or max(td1, td2) > 0.55 * bright_scale):
             continue
         full_intra = (
-            min(s1, s2) >= 0.96
+            (is_gogo_intra or c_prof.verse_symmetry_mode == "tight")
+            and min(s1, s2) >= 0.96
             and (not has_flux or min(f1, f2) >= 0.78)
             and (not has_timbre or (min(tc1, tc2) >= 0.75 and max(td1, td2) <= 0.35 * bright_scale))
         )
@@ -900,6 +919,7 @@ def _enrich_hard_16th_combos(
     ticks_per_meas: int = 48,
     oni_cluster_count: Optional[int] = None,
     bpm: float = 140.0,
+    allow_mixed: bool = False,
 ) -> int:
     """Scale Hard multi-note 16th-note combos (1110 / 2220 / paired 1110 2220) proportionally to song length & energy.
 
@@ -985,11 +1005,11 @@ def _enrich_hard_16th_combos(
             return False
         return True
 
-    def _place_3note(t0: int, col: int) -> None:
-        tk = TOK_DON if col == 0 else TOK_KA
-        out[t0] = tk
-        out[t0 + 3] = tk
-        out[t0 + 6] = tk
+    def _place_3note(t0: int, col: int, pattern: Optional[Tuple[int, int, int]] = None) -> None:
+        cols = pattern if pattern is not None else (col, col, col)
+        out[t0] = TOK_DON if cols[0] == 0 else TOK_KA
+        out[t0 + 3] = TOK_DON if cols[1] == 0 else TOK_KA
+        out[t0 + 6] = TOK_DON if cols[2] == 0 else TOK_KA
         out[t0 + 9] = TOK_EMPTY  # Crisp 16th rest after the 3-note burst
         cluster_ticks.update((t0, t0 + 3, t0 + 6))
         if high_bpm:
@@ -1069,10 +1089,18 @@ def _enrich_hard_16th_combos(
             else:
                 col1, col3 = 0, 1
 
-        _place_3note(b, col1)
-        if out[b + 18] in (TOK_DON, TOK_KA):
-            out[b + 18] = TOK_EMPTY
-        _place_3note(b + 24, col3)
+        if allow_mixed and len(paired_bars_used) % 3 == 1:
+            pat1 = (0, 0, 1) if col1 == 0 else (1, 1, 0)
+            pat3 = (1, 1, 0) if col1 == 0 else (0, 0, 1)
+            _place_3note(b, col1, pattern=pat1)
+            if out[b + 18] in (TOK_DON, TOK_KA):
+                out[b + 18] = TOK_EMPTY
+            _place_3note(b + 24, col3, pattern=pat3)
+        else:
+            _place_3note(b, col1)
+            if out[b + 18] in (TOK_DON, TOK_KA):
+                out[b + 18] = TOK_EMPTY
+            _place_3note(b + 24, col3)
         if out[b + 42] in (TOK_DON, TOK_KA):
             out[b + 42] = TOK_EMPTY
         paired_bars_used.add(m)
@@ -1138,7 +1166,13 @@ def _enrich_hard_16th_combos(
                     col = 1 - _color_of(int(out[prev_hits[-1]]))
                 else:
                     col = 0
-        _place_3note(t0, col)
+        if allow_mixed and ((m in gogo_set or (m % 4 == 3)) and (added % 3 == 1)):
+            # Use authentic don-don-ka (112), ka-ka-don (221), or don-ka-don (121) combos on Lv7+ Hard
+            mix_opts = ((0, 0, 1), (1, 1, 0), (0, 1, 0)) if col == 0 else ((1, 1, 0), (0, 0, 1), (1, 0, 1))
+            mix_pat = mix_opts[(m + added) % len(mix_opts)]
+            _place_3note(t0, col, pattern=mix_pat)
+        else:
+            _place_3note(t0, col)
         # On Beat-3 combos inside dense bars, clear tick 42 if flat so the phrase breathes cleanly
         if off == 24 and bar_hit_cnts.get(m, 0) >= (6 if high_bpm else 7) and out[m * ticks_per_meas + 42] in (TOK_DON, TOK_KA):
             out[m * ticks_per_meas + 42] = TOK_EMPTY
@@ -1146,15 +1180,16 @@ def _enrich_hard_16th_combos(
         cur_c += 1
         added += 1
 
-    # Re-enforce 100% single-color & len <= 3 across all Hard 16th clusters
+    # Re-enforce len <= 3 across all Hard 16th clusters (and single-color when allow_mixed=False)
     for cl in _find_16th_clusters(out):
         if len(cl) >= 4:
             for drop_pos in range(3, len(cl), 4):
                 out[cl[drop_pos]] = TOK_EMPTY
             cl = cl[:3]
-        col = _resolve_hard_cluster_color(out, cl, low_t, high_t)
-        for t in cl:
-            out[t] = _with_color(int(out[t]), col)
+        if not allow_mixed:
+            col = _resolve_hard_cluster_color(out, cl, low_t, high_t)
+            for t in cl:
+                out[t] = _with_color(int(out[t]), col)
 
     return added
 
@@ -1327,18 +1362,22 @@ def _relieve_bar_repetition(
     ticks_per_meas: int = 48,
     bpm: float = 140.0,
     end_tick: Optional[int] = None,
+    gogo_ranges: Optional[List[Tuple[int, int]]] = None,
+    creativity: str = "Balanced",
+    allow_mixed_hard: bool = False,
 ) -> bool:
-    """Break consecutive identical-bar and identical-rhythm sparse/quarter-note streaks.
+    """Break consecutive identical-bar, 4-bar phrase, and alternating-anchor loops across verses and outros.
 
-    Catches both exact bar repeats (e.g. `1, 1, 1` or `1222, 1222, 1222, 1222`) and
-    color-agnostic rhythmic loops (e.g. `1, 1, 2, 1` or `1222, 1222, 1221, 1222`) without
-    disturbing the final closing bar or breaking course ergonomic constraints.
-    Returns True if any measure was modified.
+    Catches exact bar repeats, color-agnostic rhythmic loops, 4-bar phrase loops, and every-other-bar
+    anchor repeats (both mid-song verses and outro) without disturbing Go-Go chorus hooks needlessly,
+    the final closing bar, or course ergonomic constraints. Returns True if any measure was modified.
     """
     T = len(out) if end_tick is None else min(len(out), end_tick)
     if T < ticks_per_meas or num_measures < 3:
         return False
 
+    c_prof = get_creativity_profile(creativity)
+    gogo_set = {m for s_m, e_m in (gogo_ranges or []) for m in range(s_m, e_m + 1)}
     roll_mask = _build_roll_mask(out)
     nonzero = np.where((out[:T] != TOK_EMPTY) & (out[:T] != TOK_ROLL_CONT))[0]
     finale_m = (int(nonzero[-1]) // ticks_per_meas) if len(nonzero) > 0 else num_measures
@@ -1369,14 +1408,28 @@ def _relieve_bar_repetition(
         (30,),
         (24, 36),
         (18, 36),
+        (24, 30),
+        (36, 42),
+        (18, 30),
+        (6, 18),
     )
 
     var_cursor = 0
     streak = 1
     rhythm_streak = 1
+    phrase4_streak = 0
     prev_sig: Optional[Tuple[int, ...]] = None
     prev_rhy: Optional[Tuple[int, ...]] = None
     changed_any = False
+    outro_start_m = max(0, max_m - max(12, int(round(0.30 * num_measures)))) if num_measures >= 24 else max_m
+
+    def _recent_sig_count(target_sig: Tuple[int, ...], cur_m: int, window: int = 10) -> int:
+        lo = max(0, cur_m - window)
+        return sum(1 for k_m in range(lo, cur_m) if _bar_sig(k_m) == target_sig)
+
+    def _recent_rhy_count(target_rhy: Tuple[int, ...], cur_m: int, window: int = 8) -> int:
+        lo = max(0, cur_m - window)
+        return sum(1 for k_m in range(lo, cur_m) if _bar_rhythm_mask(out, k_m, ticks_per_meas) == target_rhy)
 
     for m in range(max_m):
         sig = _bar_sig(m)
@@ -1389,6 +1442,7 @@ def _relieve_bar_repetition(
             prev_rhy = None
             streak = 0
             rhythm_streak = 0
+            phrase4_streak = 0
             continue
 
         rhy = _bar_rhythm_mask(out, m, ticks_per_meas)
@@ -1404,26 +1458,64 @@ def _relieve_bar_repetition(
             rhythm_streak = 1
             prev_rhy = rhy
 
+        if m >= 4 and sig == _bar_sig(m - 4):
+            phrase4_streak += 1
+        else:
+            phrase4_streak = 0
+
+        in_outro = m >= outro_start_m
+        in_gogo_m = m in gogo_set
+        in_verse_m = not in_gogo_m
+        alt2_repeat = m >= 4 and sig == _bar_sig(m - 2) and (
+            sig == _bar_sig(m - 4)
+            or ((in_outro or (in_verse_m and c_prof.name != "Safe")) and _bar_rhythm_mask(out, m - 4, ticks_per_meas) == rhy)
+        )
+        recent_cnt = _recent_sig_count(sig, m, window=12 if in_outro else 10)
+        recent_rhy_cnt = _recent_rhy_count(rhy, m, window=10 if in_outro else 8)
         is_sparse_bare = len(hit_offs) <= 1
         is_flat_quarter = (2 <= len(hit_offs) <= 4) and all((off % 12) == 0 for off in hit_offs)
-        sig_count_thresh = max(6, int(round(0.10 * num_measures)))
+        sig_count_thresh = max(6, min(10, int(round(0.07 * num_measures))))
 
         if diff_name == "Easy":
             need_vary = (
                 streak >= 3
                 or (is_sparse_bare and rhythm_streak >= 3)
+                or (len(hit_offs) >= 2 and alt2_repeat)
+                or (phrase4_streak >= (3 if in_outro else (4 if in_verse_m else 6)))
                 or ((m % 4 == 3) and sig_counts.get(sig, 0) >= sig_count_thresh)
             )
         elif diff_name == "Normal":
+            norm_streak_lim = 3 if (in_verse_m and c_prof.name == "Creative") else 4
+            norm_p4_lim = 3 if (in_outro or (in_verse_m and c_prof.name != "Safe")) else 5
+            norm_rec_lim = 2 if in_outro else (3 if (in_verse_m and c_prof.name == "Creative") else 4)
             need_vary = (
-                streak >= 4
+                streak >= norm_streak_lim
                 or ((len(hit_offs) <= 2 or is_flat_quarter) and rhythm_streak >= 4)
+                or alt2_repeat
+                or phrase4_streak >= norm_p4_lim
+                or recent_cnt >= norm_rec_lim
+                or (in_outro and recent_rhy_cnt >= 3)
                 or ((m % 4 == 3) and sig_counts.get(sig, 0) >= sig_count_thresh)
             )
         elif diff_name == "Hard":
-            need_vary = streak >= 4 or ((is_sparse_bare or is_flat_quarter) and rhythm_streak >= 4)
+            hard_streak_lim = 3 if (in_verse_m and c_prof.name == "Creative") else 4
+            hard_p4_lim = 3 if in_outro else (4 if (in_verse_m and c_prof.name != "Safe") else 6)
+            need_vary = (
+                streak >= hard_streak_lim
+                or ((is_sparse_bare or is_flat_quarter) and rhythm_streak >= 4)
+                or ((in_outro or in_verse_m) and alt2_repeat)
+                or phrase4_streak >= hard_p4_lim
+                or (in_outro and recent_cnt >= 3)
+                or (in_verse_m and c_prof.name == "Creative" and recent_cnt >= 3)
+            )
         else:
-            need_vary = streak >= 4 or ((is_sparse_bare or is_flat_quarter) and rhythm_streak >= 4)
+            oni_p4_lim = 4 if in_outro else (5 if (in_verse_m and c_prof.name == "Creative") else 8)
+            need_vary = (
+                streak >= 4
+                or ((is_sparse_bare or is_flat_quarter) and rhythm_streak >= 4)
+                or ((in_outro or (in_verse_m and c_prof.name == "Creative")) and alt2_repeat)
+                or phrase4_streak >= oni_p4_lim
+            )
 
         if not need_vary:
             continue
@@ -1489,6 +1581,8 @@ def _relieve_bar_repetition(
                             varied = True
                             break
             if not varied:
+                norm_cands: List[Tuple[int, int, int, List[int]]] = []
+                # 1. Color-flip motifs
                 for k_c in range(len(norm_offsets)):
                     offs = norm_offsets[(var_cursor + k_c) % len(norm_offsets)]
                     trial = list(sig)
@@ -1502,37 +1596,116 @@ def _relieve_bar_repetition(
                             if _can_insert_clean_hit(out, roll_mask, t_abs, min_spacing=6, min_roll_clear=12, max_8th_chain=4):
                                 trial[off_t] = TOK_KA if (off_t in (30, 36)) else TOK_DON
                                 changed = True
-                    trial_sig = tuple(trial)
-                    if changed and trial_sig != sig and sig_counts.get(trial_sig, 0) < sig_counts.get(sig, 1):
-                        sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                    if changed:
+                        trial_sig = tuple(trial)
+                        if trial_sig != sig:
+                            r_c = _recent_sig_count(trial_sig, m, window=10)
+                            g_c = sig_counts.get(trial_sig, 0)
+                            if r_c == 0 or g_c < sig_counts.get(sig, 1):
+                                norm_cands.append((r_c, g_c, 0, trial))
+                # 2. Rhythmic syncopation shifts (dotted-quarter, beat-displacement pickups) & contrasting 2/3-note turnarounds
+                shift_pairs = ((18, 12), (30, 24), (42, 36), (6, 0), (12, 18), (24, 30), (36, 42))
+                for src_off, dst_off in shift_pairs:
+                    if _is_hit(sig[src_off]) and sig[src_off] not in (TOK_BIG_DON, TOK_BIG_KA) and sig[dst_off] == TOK_EMPTY:
+                        trial = list(sig)
+                        moved_tk = trial[src_off]
+                        trial[src_off] = TOK_EMPTY
                         out[m_start : m_start + ticks_per_meas] = trial
-                        sig_counts[trial_sig] = sig_counts.get(trial_sig, 0) + 1
-                        var_cursor += 1
-                        varied = True
-                        break
+                        can_put = _can_insert_clean_hit(out, roll_mask, m_start + dst_off, min_spacing=6, min_roll_clear=12, max_8th_chain=4)
+                        out[m_start : m_start + ticks_per_meas] = sig
+                        if can_put:
+                            trial[dst_off] = TOK_DON if dst_off == 0 else moved_tk
+                            trial_sig = tuple(trial)
+                            if trial_sig != sig:
+                                r_c = _recent_sig_count(trial_sig, m, window=10)
+                                g_c = sig_counts.get(trial_sig, 0)
+                                norm_cands.append((r_c, g_c, 1, trial))
+                # 2b. Dotted-quarter syncopation motifs (0, 18, 36) & contrasting 2/3-note Don/Ka turnarounds
+                no_bar_big_n = not any(tk in (TOK_BIG_DON, TOK_BIG_KA) for tk in sig)
+                if no_bar_big_n and len(hit_offs) >= 2:
+                    dotted_motifs: Tuple[Tuple[Tuple[int, int], ...], ...] = (
+                        ((0, TOK_DON), (18, TOK_KA), (36, TOK_DON)),
+                        ((0, TOK_DON), (18, TOK_DON), (30, TOK_KA), (36, TOK_KA)),
+                        ((0, TOK_DON), (12, TOK_DON), (30, TOK_KA), (42, TOK_DON)),
+                        ((0, TOK_DON), (18, TOK_KA), (24, TOK_DON), (36, TOK_KA)),
+                    )
+                    for mot in dotted_motifs:
+                        trial = [TOK_EMPTY] * ticks_per_meas
+                        for m_off, m_tk in mot:
+                            trial[m_off] = m_tk
+                        trial_sig = tuple(trial)
+                        if trial_sig != sig and not np.any(roll_mask[max(0, m_start - 12) : min(len(out), m_start + ticks_per_meas + 12)]):
+                            r_c = _recent_sig_count(trial_sig, m, window=10)
+                            g_c = sig_counts.get(trial_sig, 0)
+                            norm_cands.append((r_c, g_c, 1, trial))
+                if len(hit_offs) >= 4:
+                    for off_drop in (42, 30, 18, 12):
+                        if _is_hit(sig[off_drop]) and sig[off_drop] not in (TOK_BIG_DON, TOK_BIG_KA):
+                            trial = list(sig)
+                            trial[off_drop] = TOK_EMPTY
+                            trial_sig = tuple(trial)
+                            r_c = _recent_sig_count(trial_sig, m, window=10)
+                            g_c = sig_counts.get(trial_sig, 0)
+                            norm_cands.append((r_c, g_c, 2, trial))
+                if norm_cands:
+                    norm_cands.sort(key=lambda item: (item[0], item[1], item[2]))
+                    best_r, best_g = norm_cands[0][0], norm_cands[0][1]
+                    tied = [c for c in norm_cands if c[0] == best_r and c[1] == best_g]
+                    best_trial = tied[var_cursor % len(tied)][3]
+                    trial_sig = tuple(best_trial)
+                    sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                    out[m_start : m_start + ticks_per_meas] = best_trial
+                    sig_counts[trial_sig] = sig_counts.get(trial_sig, 0) + 1
+                    var_cursor += 1
+                    varied = True
         elif diff_name == "Hard":
             can_tail = not np.any(roll_mask[max(0, m_start + 18) : min(len(out), m_start + 48)])
             no_tail_big = not np.any(
                 (out[max(0, m_start + 18) : min(len(out), m_start + 54)] == TOK_BIG_DON)
                 | (out[max(0, m_start + 18) : min(len(out), m_start + 54)] == TOK_BIG_KA)
             )
-            if can_tail and no_tail_big and (var_cursor % 2 == 0 or streak >= 4):
+            bar_16th_offs = {
+                off for k_i in range(1, len(hit_offs))
+                if (hit_offs[k_i] - hit_offs[k_i - 1]) == 3
+                for off in (hit_offs[k_i - 1], hit_offs[k_i])
+            }
+            hard_mode = var_cursor % 4
+            if can_tail and no_tail_big and (hard_mode == 0 or (streak >= 4 and not bar_16th_offs)):
+                # Option A: Crisp 3-note 16th turnaround on Beat 3 (single-color by default, 112/221 when mixed allowed)
                 tail_col = 1 if _color_of(int(out[m_start])) == 0 else 0
-                tk_t = TOK_DON if tail_col == 0 else TOK_KA
                 sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
                 if bpm >= 180.0 and out[m_start + 18] in (TOK_DON, TOK_KA) and not _is_hit(int(out[m_start + 15])):
                     out[m_start + 18] = TOK_EMPTY
                 out[m_start + 24 : m_start + 48] = TOK_EMPTY
-                out[m_start + 24] = tk_t
-                out[m_start + 27] = tk_t
-                out[m_start + 30] = tk_t
+                if allow_mixed_hard and (var_cursor % 3 == 1):
+                    p3 = (tail_col, tail_col, 1 - tail_col)
+                else:
+                    p3 = (tail_col, tail_col, tail_col)
+                out[m_start + 24] = TOK_DON if p3[0] == 0 else TOK_KA
+                out[m_start + 27] = TOK_DON if p3[1] == 0 else TOK_KA
+                out[m_start + 30] = TOK_DON if p3[2] == 0 else TOK_KA
                 new_sig = _bar_sig(m)
                 sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
                 var_cursor += 1
                 varied = True
-            elif can_tail and no_tail_big:
-                # Alternate turnaround with an 8th-note syncopated pickup on Beat 2.5 / Beat 4
-                for off_p in (18, 30, 42):
+            elif can_tail and no_tail_big and hard_mode == 1 and not bar_16th_offs and not any(tk in (TOK_BIG_DON, TOK_BIG_KA) for tk in sig):
+                # Option B: Dotted-quarter syncopation groove (Beat 1 -> Beat 2.5 -> Beat 4) with contrasting colors
+                if not np.any(roll_mask[max(0, m_start - 6) : min(len(out), m_start + 54)]):
+                    sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                    b1_c = _color_of(int(out[m_start])) if _is_hit(int(out[m_start])) else 0
+                    opp_c = 1 - b1_c
+                    out[m_start : m_start + ticks_per_meas] = TOK_EMPTY
+                    out[m_start + 0] = TOK_DON if b1_c == 0 else TOK_KA
+                    out[m_start + 18] = TOK_DON if opp_c == 0 else TOK_KA
+                    out[m_start + 30] = TOK_DON if opp_c == 0 else TOK_KA
+                    out[m_start + 36] = TOK_DON if b1_c == 0 else TOK_KA
+                    new_sig = _bar_sig(m)
+                    sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                    var_cursor += 1
+                    varied = True
+            if (not varied) and can_tail and no_tail_big and hard_mode in (1, 2):
+                # Option C: Beat-displacement 8th pickup on Beat 2.5 / Beat 3.5 / Beat 4.5
+                for off_p in (18, 30, 42, 6):
                     t_abs = m_start + off_p
                     if out[t_abs] == TOK_EMPTY and _can_insert_clean_hit(out, roll_mask, t_abs, min_spacing=6, min_roll_clear=6):
                         sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
@@ -1543,6 +1716,24 @@ def _relieve_bar_repetition(
                         var_cursor += 1
                         varied = True
                         break
+            if (not varied) and can_tail and no_tail_big:
+                # Option D: Contrasting 2-note / 3-note Don/Ka tail turnaround (outside 16th clusters & Big Notes)
+                tail_cands = [
+                    off_t for off_t in (24, 30, 36, 42)
+                    if _is_hit(int(out[m_start + off_t]))
+                    and out[m_start + off_t] not in (TOK_BIG_DON, TOK_BIG_KA)
+                    and off_t not in bar_16th_offs
+                ]
+                if tail_cands:
+                    flip_span = tail_cands[-min(3, len(tail_cands)):] if len(tail_cands) >= 2 else tail_cands
+                    opp_c = 1 - _color_of(int(out[m_start + flip_span[0]]))
+                    sig_counts[sig] = max(0, sig_counts.get(sig, 1) - 1)
+                    for off_t in flip_span:
+                        out[m_start + off_t] = _with_color(int(out[m_start + off_t]), opp_c)
+                    new_sig = _bar_sig(m)
+                    sig_counts[new_sig] = sig_counts.get(new_sig, 0) + 1
+                    var_cursor += 1
+                    varied = True
         else:
             # Oni/Edit: break quarter-note/sparse rhythm monotony with an audio-aligned 8th pickup or 3-note burst
             inserted_rhythm = False
@@ -1614,25 +1805,42 @@ def _relieve_bar_repetition(
             streak = 1
             rhythm_streak = 1
 
-    # Break stuck 2-bar A-B-A-B-A-B loops (>= 3 full cycles = 6 bars) on Easy/Normal ONLY
-    if diff_name in ("Easy", "Normal"):
+    # Break stuck 2-bar (A-B-A-B-A-B) and 4-bar (A-B-C-D-A-B-C-D) loops on Easy/Normal/Hard
+    if diff_name in ("Easy", "Normal", "Hard"):
+        hard_cl_map = {ct: cl for cl in _find_16th_clusters(out) for ct in cl} if diff_name == "Hard" else {}
         cycle_count = 0
+        cycle4_count = 0
         for m in range(2, max_m):
             sig_m = _bar_sig(m)
             if not any(_is_hit(tk) for tk in sig_m) or any(TOK_ROLL_START <= tk <= TOK_ROLL_CONT for tk in sig_m):
                 cycle_count = 0
+                cycle4_count = 0
                 continue
-            if sig_m == _bar_sig(m - 2) and _bar_sig(m - 1) == _bar_sig(m - 3) if m >= 3 else False:
+            if sig_m == _bar_sig(m - 2) and (_bar_sig(m - 1) == _bar_sig(m - 3) if m >= 3 else False):
                 cycle_count += 1
             else:
                 cycle_count = 0
-            if cycle_count >= 3:
+            if m >= 7 and sig_m == _bar_sig(m - 4) and _bar_sig(m - 1) == _bar_sig(m - 5) and _bar_sig(m - 2) == _bar_sig(m - 6):
+                cycle4_count += 1
+            else:
+                cycle4_count = 0
+            c2_lim = 2 if (diff_name == "Hard" and m not in gogo_set and c_prof.name == "Creative") else 3
+            if cycle_count >= c2_lim or cycle4_count >= 2:
+                # Preserve Go-Go chorus hooks on Hard in Safe mode
+                if diff_name == "Hard" and m in gogo_set and c_prof.name == "Safe":
+                    continue
                 m_start = m * ticks_per_meas
-                for off_t in (36, 24, 12):
+                for off_t in (36, 24, 12, 30, 18):
                     t_cand = m_start + off_t
                     if _is_hit(int(out[t_cand])) and out[t_cand] not in (TOK_BIG_DON, TOK_BIG_KA):
-                        out[t_cand] = TOK_KA if _color_of(int(out[t_cand])) == 0 else TOK_DON
+                        opp = 1 - _color_of(int(out[t_cand]))
+                        if diff_name == "Hard" and t_cand in hard_cl_map:
+                            for ct in hard_cl_map[t_cand]:
+                                out[ct] = _with_color(int(out[ct]), opp)
+                        else:
+                            out[t_cand] = TOK_KA if opp == 1 else TOK_DON
                         cycle_count = 0
+                        cycle4_count = 0
                         changed_any = True
                         break
 
@@ -1650,6 +1858,7 @@ def _apply_musical_finale(
     high_t: np.ndarray,
     big_cap: float,
     ticks_per_meas: int = 48,
+    allow_mixed_hard: bool = False,
 ) -> None:
     """Anchor the finale Big Note (3/4) on a strong musical landing (Beat 1 or Beat 3) with a clean closing cadence.
 
@@ -1769,7 +1978,7 @@ def _apply_musical_finale(
             # Place crisp 3-note 16th pickup at [target_t-12, target_t-9, target_t-6] -> 6-tick (0.5b) clearance to finale!
             if target_t >= 15 and _is_hit(int(out[target_t - 15])):
                 out[target_t - 15] = TOK_EMPTY  # Ensure strict 3-note cluster
-            if diff_name == "Hard":
+            if diff_name == "Hard" and not allow_mixed_hard:
                 # Open a clean 1.0-beat breath before the closing 3-note Hard pickup (e.g. ...10002220, -> 3,)
                 if (
                     target_t >= 18
@@ -1784,7 +1993,7 @@ def _apply_musical_finale(
                 out[target_t - 9] = p_tk
                 out[target_t - 6] = p_tk
             else:
-                # Iconic Oni/Edit 3-note compound pickup: DDK -> Big Don, KKD -> Big Ka
+                # Iconic 3-note compound pickup: DDK -> Big Don, KKD -> Big Ka
                 if col == 0:
                     out[target_t - 12] = TOK_DON
                     out[target_t - 9] = TOK_DON
@@ -1807,6 +2016,7 @@ def _polish_ml_course_tokens(
     config: ChartConfig,
     ticks_per_meas: int = 48,
     bpm: float = 140.0,
+    course_level: Optional[int] = None,
 ) -> np.ndarray:
     """Apply lightweight, audio-aware Taiko ergonomic polish to raw Transformer tokens.
 
@@ -2038,13 +2248,28 @@ def _polish_ml_course_tokens(
     # ------------------------------------------------------------------
     # Pass 2c: Audio Self-Similarity Phrase & Chorus Symmetry (A-A-A-B)
     # ------------------------------------------------------------------
-    _apply_audio_phrase_symmetry(out, diff_name, num_measures, audio_feats_np, gogo_ranges, ticks_per_meas)
+    c_prof = get_creativity_profile(getattr(config, "creativity", "Balanced"))
+    _apply_audio_phrase_symmetry(
+        out,
+        diff_name,
+        num_measures,
+        audio_feats_np,
+        gogo_ranges,
+        ticks_per_meas,
+        creativity=c_prof.name,
+    )
 
     # ------------------------------------------------------------------
     # Pass 3: 16th-Note Cluster Grammar (Hard & Oni / Edit)
     # ------------------------------------------------------------------
+    allow_mixed_hard = (
+        (diff_name == "Hard")
+        and (course_level is not None)
+        and (course_level >= c_prof.hard_mixed_min_level)
+    )
     if diff_name == "Hard":
-        # 3a. Enforce 100% single-color, cap len<=3, and upgrade/clean 2-note 16ths into 3-note bursts
+        gogo_set_h = {m for s_m, e_m in gogo_ranges for m in range(s_m, e_m + 1)}
+        # 3a. Cap len<=3, upgrade/clean 2-note 16ths into 3-note bursts, and preserve single-color on Lv<=6 (or allow 112/221/121 on Lv>=7)
         clusters = _find_16th_clusters(out)
         for cl in clusters:
             if len(cl) >= 4:
@@ -2063,31 +2288,85 @@ def _polish_ml_course_tokens(
                     and out[t1] not in (TOK_BIG_DON, TOK_BIG_KA)
                 )
                 if can_extend and float(flux[t2]) >= 0.45 * float(flux[t1]):
-                    col = _color_of(int(out[t0]))
-                    out[t0] = _with_color(int(out[t0]), col)
-                    out[t1] = _with_color(int(out[t1]), col)
-                    out[t2] = TOK_DON if col == 0 else TOK_KA
+                    c0 = _color_of(int(out[t0]))
+                    c1 = _color_of(int(out[t1]))
+                    out[t0] = _with_color(int(out[t0]), c0)
+                    out[t1] = _with_color(int(out[t1]), c1 if allow_mixed_hard else c0)
+                    if allow_mixed_hard and c0 == c1 and float(high_t[t2] - low_t[t2]) * (1.0 if c0 == 0 else -1.0) > 0.06:
+                        c2 = 1 - c0
+                    else:
+                        c2 = c0
+                    out[t2] = TOK_DON if c2 == 0 else TOK_KA
                 else:
                     # Trim the weaker off-16th note
                     drop_t = t1 if (t1 % 6) != 0 else t0
                     if out[drop_t] not in (TOK_BIG_DON, TOK_BIG_KA):
                         out[drop_t] = TOK_EMPTY
 
-        # Re-enforce 100% single-color across all remaining Hard 16th clusters
-        for cl in _find_16th_clusters(out):
+        # Enforce len <= 3 across all remaining Hard 16th clusters; enforce 100% single-color when Lv<=6
+        cur_h_cls = _find_16th_clusters(out)
+        for cl in cur_h_cls:
             if len(cl) >= 5:
                 for drop_pos in range(3, len(cl), 4):
                     out[cl[drop_pos]] = TOK_EMPTY
                 cl = cl[:3]
-            col = _resolve_hard_cluster_color(out, cl, low_t, high_t)
-            for t in cl:
-                out[t] = _with_color(int(out[t]), col)
+            if not allow_mixed_hard:
+                col = _resolve_hard_cluster_color(out, cl, low_t, high_t)
+                for t in cl:
+                    out[t] = _with_color(int(out[t]), col)
+
+        # Keep mixed-color Hard 16th combos inside the Creativity preset's target band
+        # (Safe: ~10-15% at Lv7+; Balanced: ~18-30% at Lv7+; Creative: ~25-35% at Lv6+)
+        if allow_mixed_hard:
+            min_mix_h, max_mix_h = c_prof.hard_mixed_ratio_range
+            mono_floor_h = 1.0 - max_mix_h
+            mono_ceil_h = 1.0 - min_mix_h
+            mono_target_h = 1.0 - 0.5 * (min_mix_h + max_mix_h)
+            cls_all_h = _find_16th_clusters(out)
+            cls_3 = [cl for cl in cls_all_h if len(cl) == 3]
+            if len(cls_all_h) >= 4:
+                mono_all_h = [cl for cl in cls_all_h if len({_color_of(int(out[t])) for t in cl}) == 1]
+                mono_ratio_all = len(mono_all_h) / float(len(cls_all_h))
+                if mono_ratio_all < mono_floor_h:
+                    mixed_all = [cl for cl in cls_all_h if len({_color_of(int(out[t])) for t in cl}) > 1]
+                    need_mono = max(1, int(np.ceil((mono_floor_h + 0.02) * len(cls_all_h))) - len(mono_all_h))
+                    # Preserve Go-Go / turnaround mixed clusters first; convert non-Go-Go excess back to single-color
+                    mixed_all.sort(key=lambda cl: (1 if ((cl[0] // ticks_per_meas) in gogo_set_h or (cl[0] // ticks_per_meas) % 4 == 3) else 0, cl[0]))
+                    for cl in mixed_all[:need_mono]:
+                        col = _resolve_hard_cluster_color(out, cl, low_t, high_t)
+                        for t in cl:
+                            out[t] = _with_color(int(out[t]), col)
+                elif len(cls_3) >= 6:
+                    mono_3 = [cl for cl in cls_3 if len({_color_of(int(out[t])) for t in cl}) == 1]
+                    mono_ratio_h = len(mono_3) / float(len(cls_3))
+                    if mono_ratio_h > mono_ceil_h:
+                        need_mix = max(1, int(round((mono_ratio_h - mono_target_h) * len(cls_3))))
+                        cands_mix = [
+                            cl for cl in mono_3
+                            if ((cl[0] // ticks_per_meas) in gogo_set_h or (cl[0] // ticks_per_meas) % 4 == 3)
+                            and all(out[t] not in (TOK_BIG_DON, TOK_BIG_KA) for t in cl)
+                        ]
+                        if len(cands_mix) < need_mix:
+                            cands_mix = [
+                                cl for cl in mono_3
+                                if all(out[t] not in (TOK_BIG_DON, TOK_BIG_KA) for t in cl)
+                            ]
+                        for m_idx_h, cl in enumerate(cands_mix[:need_mix]):
+                            c_base = _color_of(int(out[cl[0]]))
+                            if m_idx_h % 3 == 2 and (cl[0] % ticks_per_meas) != 0:
+                                pat = (c_base, 1 - c_base, c_base)  # 121 / 212
+                            else:
+                                pat = (c_base, c_base, 1 - c_base)  # 112 / 221
+                            for t, col in zip(cl, pat):
+                                out[t] = _with_color(int(out[t]), col)
 
         # Break any pre-existing Oni-style back-to-back 16th clusters across barlines (e.g. 1110 | 1110)
         _dechain_hard_16th_clusters(out, ticks_per_meas=ticks_per_meas, bpm=bpm)
 
-        # Scale Hard multi-note 16th combos (1110 / 2220 / paired call-and-response) proportionally to song length & energy
-        _enrich_hard_16th_combos(out, num_measures, gogo_ranges, flux, low_t, high_t, ticks_per_meas, bpm=bpm)
+        # Scale Hard multi-note 16th combos (1110 / 2220 / paired call-and-response + Lv7+ 112/221)
+        _enrich_hard_16th_combos(
+            out, num_measures, gogo_ranges, flux, low_t, high_t, ticks_per_meas, bpm=bpm, allow_mixed=allow_mixed_hard
+        )
 
         # Enforce BPM-aware Hard continuous <=0.5b chain cap and phrase breathing room
         _enforce_hard_continuous_chain_cap(
@@ -2173,10 +2452,16 @@ def _polish_ml_course_tokens(
                 cl for cl in clusters if len({_color_of(int(out[t])) for t in cl}) == 1
             ]
             mono_ratio = len(mono_clusters) / float(len(clusters))
-            if mono_ratio > 0.34:
-                # Target ~24% monochromatic clusters (keep DDD/KKK for accents, diversify the rest)
-                need_convert = int(round((mono_ratio - 0.24) * len(clusters)))
-                motifs_3 = ((0, 0, 1), (0, 1, 1), (1, 1, 0))  # DDK, DKK, KKD
+            oni_mono_trig = 0.28 if c_prof.name == "Creative" else (0.38 if c_prof.name == "Safe" else 0.34)
+            oni_mono_targ = 0.20 if c_prof.name == "Creative" else (0.28 if c_prof.name == "Safe" else 0.24)
+            if mono_ratio > oni_mono_trig:
+                # Diversify excess monochromatic clusters into iconic compounds (wider pool in Creative mode)
+                need_convert = int(round((mono_ratio - oni_mono_targ) * len(clusters)))
+                motifs_3 = (
+                    ((0, 0, 1), (0, 1, 1), (1, 1, 0), (1, 0, 0), (0, 1, 0))
+                    if c_prof.name == "Creative"
+                    else ((0, 0, 1), (0, 1, 1), (1, 1, 0))
+                )
                 motifs_5 = ((0, 0, 1, 0, 0), (0, 1, 1, 1, 0), (1, 1, 0, 1, 1), (0, 0, 1, 1, 0), (0, 0, 1, 0, 1))
                 motifs_7 = ((0, 0, 1, 1, 0, 0, 1), (1, 1, 0, 0, 1, 1, 0), (0, 0, 0, 1, 1, 1, 0))
                 conv = 0
@@ -2185,9 +2470,10 @@ def _polish_ml_course_tokens(
                         break
                     if len(cl) == 3:
                         if (cl[0] % ticks_per_meas) == 0:
-                            pat = motifs_3[conv % 2]  # DDK or DKK
+                            b1_opts = tuple(p for p in motifs_3 if p[0] == 0)
+                            pat = b1_opts[conv % len(b1_opts)]
                         else:
-                            pat = motifs_3[conv % 3]
+                            pat = motifs_3[conv % len(motifs_3)]
                         for t, col in zip(cl, pat):
                             out[t] = _with_color(int(out[t]), col)
                         conv += 1
@@ -2435,7 +2721,7 @@ def _polish_ml_course_tokens(
     # ------------------------------------------------------------------
     # Pass 5: Lower-Difficulty & Global Bar-Repetition Relief
     # ------------------------------------------------------------------
-    _relieve_bar_repetition(
+    if _relieve_bar_repetition(
         out,
         diff_name,
         num_measures,
@@ -2446,7 +2732,14 @@ def _polish_ml_course_tokens(
         rms_t,
         ticks_per_meas=ticks_per_meas,
         bpm=bpm,
-    )
+        gogo_ranges=gogo_ranges,
+        creativity=c_prof.name,
+        allow_mixed_hard=allow_mixed_hard,
+    ) and diff_name == "Hard":
+        _dechain_hard_16th_clusters(out, ticks_per_meas=ticks_per_meas, bpm=bpm)
+        _enforce_hard_continuous_chain_cap(
+            out, num_measures, gogo_ranges, flux, rms_t, ticks_per_meas=ticks_per_meas, bpm=bpm
+        )
 
     # ------------------------------------------------------------------
     # Pass 5b: Phrase-Aware Monochrome Run Breaker (Eliminates boring 15-60 note Don walls)
@@ -2587,7 +2880,9 @@ def _polish_ml_course_tokens(
     # Pass 7: Musical Finale Resolution (Strong Beat 1/3 Big Note + Closing Cadence)
     # ------------------------------------------------------------------
     if config.big_note_sensitivity > 0.01:
-        _apply_musical_finale(out, diff_name, num_measures, rms_t, flux, low_t, high_t, big_cap, ticks_per_meas)
+        _apply_musical_finale(
+            out, diff_name, num_measures, rms_t, flux, low_t, high_t, big_cap, ticks_per_meas, allow_mixed_hard=allow_mixed_hard
+        )
 
     return out
 
@@ -2874,6 +3169,7 @@ def _reconcile_ml_course_suite(
     config: ChartConfig,
     ticks_per_meas: int = 48,
     bpm: float = 140.0,
+    course_levels: Optional[Dict[str, int]] = None,
 ) -> Dict[str, np.ndarray]:
     """Reconcile cross-difficulty separation, active quiet-intro phrasing, and Go-Go NPS lift across courses.
 
@@ -3251,6 +3547,8 @@ def _reconcile_ml_course_suite(
                     modified.add(cname)
 
     # Cross-course Hard 16th-combo density check against Oni's 16th cluster count
+    c_prof_suite = get_creativity_profile(getattr(config, "creativity", "Balanced"))
+    allow_mixed_hard_suite = (course_levels is not None) and (course_levels.get("Hard", 0) >= c_prof_suite.hard_mixed_min_level)
     if "Hard" in polished_map and oni_arr is not None:
         oni_c_cnt = len(_find_16th_clusters(oni_arr))
         if _enrich_hard_16th_combos(
@@ -3263,6 +3561,7 @@ def _reconcile_ml_course_suite(
             ticks_per_meas=ticks_per_meas,
             oni_cluster_count=oni_c_cnt,
             bpm=bpm,
+            allow_mixed=allow_mixed_hard_suite,
         ) > 0:
             modified.add("Hard")
 
@@ -3281,6 +3580,9 @@ def _reconcile_ml_course_suite(
             ticks_per_meas=ticks_per_meas,
             bpm=bpm,
             end_tick=finale_ticks.get(cname, T),
+            gogo_ranges=gogo_ranges,
+            creativity=c_prof_suite.name,
+            allow_mixed_hard=(cname == "Hard" and allow_mixed_hard_suite),
         ):
             modified.add(cname)
 

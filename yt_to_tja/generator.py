@@ -30,6 +30,7 @@ from yt_to_tja.config import (
     DifficultyPreset,
     GridStepFeature,
     SongMetadata,
+    get_creativity_profile,
 )
 from yt_to_tja.downloader import AUDIO_FILENAME
 from yt_to_tja.utils import format_tja_offset, sanitize_tja_header_value
@@ -348,7 +349,9 @@ def _assemble_course_from_masks(
     )
 
     # 4. Phrase Group Color Coherence (full 8/16-bar Chorus 1 <-> Chorus 2) & 2-Bar Mirror Symmetry!
+    #    Scales non-Go-Go verse lock strictness & motif rotation by Creativity preset while keeping Go-Go hooks cohesive.
     if use_fun_sculpting and subdivisions == 16:
+        c_prof = get_creativity_profile(config.creativity)
         group_ids = analysis.phrase_group_ids
         sim_refs = analysis.measure_similar_ref
         sim_scores = analysis.measure_similar_score
@@ -364,17 +367,27 @@ def _assemble_course_from_masks(
             if any(c in "56789" for c in m_slice) or not any(c in ("1", "2") for c in m_slice):
                 continue
 
+            in_gogo_m = m in gogo_measure_set
+            # Creative mode skips verbatim verse color-locking while preserving Go-Go chorus hooks
+            if (not in_gogo_m) and c_prof.proc_verse_group_lock == "off":
+                continue
+
             ref: Optional[int] = None
             chosen_gid: Optional[int] = None
+            verse_clone_cap = max_group_clones if in_gogo_m else (
+                max_group_clones if c_prof.proc_verse_group_lock == "tight" else max(8, max_group_clones // 2)
+            )
+            verse_sim_req = 0.88 if in_gogo_m else (0.88 if c_prof.proc_verse_color_clone else 0.94)
             if has_groups and group_ids[m] >= 0:
                 gid = group_ids[m]
                 if gid in group_anchor:
-                    if group_clone_counts.get(gid, 0) < max_group_clones:
-                        ref = group_anchor[gid]
-                        chosen_gid = gid
+                    if group_clone_counts.get(gid, 0) < verse_clone_cap:
+                        if in_gogo_m or (not has_sims) or sim_scores[m] >= verse_sim_req:
+                            ref = group_anchor[gid]
+                            chosen_gid = gid
                 else:
                     group_anchor[gid] = m
-            elif has_sims and sim_refs[m] is not None and sim_scores[m] >= 0.88:
+            elif has_sims and sim_refs[m] is not None and sim_scores[m] >= verse_sim_req:
                 ref = sim_refs[m]
 
             if ref is None or ref < 0 or (m - ref) < 4 or m % 4 == 3:
@@ -382,7 +395,7 @@ def _assemble_course_from_masks(
                 # (Angel Dream, Night of Knights, Saitama 2000, Senbonzakura Ura signature flow-state groove!)
                 if (
                     preset.name in ("Hard", "Oni", "Edit")
-                    and (m in gogo_measure_set)
+                    and in_gogo_m
                     and (m % 4 != 3)
                 ):
                     for lag in (2, 4):
@@ -416,7 +429,7 @@ def _assemble_course_from_masks(
                                     )
                             break
                 continue
-            if (m in gogo_measure_set) != (ref in gogo_measure_set):
+            if in_gogo_m != (ref in gogo_measure_set):
                 continue
 
             r_start = ref * subdivisions
@@ -433,8 +446,11 @@ def _assemble_course_from_masks(
             )
             ref_mean_ka = float(np.mean([ka_scores[r_start + s] for s in range(subdivisions) if r_slice[s] != "0"]))
             cur_mean_ka = float(np.mean([ka_scores[m_start + s] for s in range(subdivisions) if m_slice[s] != "0"]))
+            invert_ka_thresh = 0.25 if in_gogo_m else (0.25 if c_prof.proc_verse_color_clone else 0.14)
             should_invert = would_triple or (
-                (m - ref == 4) and (preset.name in ("Hard", "Oni", "Edit")) and abs(cur_mean_ka - ref_mean_ka) > 0.25
+                (m - ref == 4) and (preset.name in ("Hard", "Oni", "Edit")) and abs(cur_mean_ka - ref_mean_ka) > invert_ka_thresh
+            ) or (
+                (not in_gogo_m) and (not c_prof.proc_verse_color_clone) and (m % 4 == 2)
             )
             for s in range(subdivisions):
                 ch = r_slice[s]

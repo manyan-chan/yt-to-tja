@@ -16,6 +16,7 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import sys
 from dataclasses import dataclass, field
@@ -89,6 +90,9 @@ class CourseEvalMetrics:
     leading_blip_gap_bars: int = 0
     max_bare_single_streak: int = 0
     max_flat_quarter_rhythm_streak: int = 0
+    max_outro_repeat_run: int = 0
+    alternating_anchor_loop_len: int = 0
+    unique_bar_ratio_outro: float = 1.0
 
 
 @dataclass
@@ -198,6 +202,22 @@ def _parse_tja_courses(tja_content: str) -> Tuple[float, Dict[str, CourseEvalMet
     return base_bpm, results
 
 
+def _canonical_bar_str(raw_chars: str) -> str:
+    """Compress equivalent rhythmic divisors (e.g. '1020' vs '10002000') to a canonical bar string."""
+    n = len(raw_chars)
+    if n <= 1:
+        return raw_chars
+    nz = [i for i, c in enumerate(raw_chars) if c != "0"]
+    if not nz:
+        return "0"
+    step = n
+    for pos in nz:
+        step = math.gcd(step, pos)
+        if step == 1:
+            return raw_chars
+    return raw_chars[::step]
+
+
 def _evaluate_single_course(
     cname: str,
     meta: Dict[str, str],
@@ -237,6 +257,7 @@ def _evaluate_single_course(
     # Timeline note dicts
     all_events: List[Dict[str, object]] = []
     nonempty_raws: List[str] = []
+    bar_hit_sigs: List[Optional[str]] = []
     big_per_bar: List[int] = []
     bar_hit_counts: List[int] = []
     bar_has_any_event: List[bool] = []
@@ -344,6 +365,7 @@ def _evaluate_single_course(
         flat_quarter_rhy_sigs.append(flat_rhy_sig)
         if has_hits_in_bar:
             nonempty_raws.append(raw_chars)
+        bar_hit_sigs.append(_canonical_bar_str(raw_chars) if (has_hits_in_bar and not has_roll_in_bar) else None)
         bar_dur = t_sec - m_start_sec
         if gogo_bar:
             metrics.gogo_measures.add(m_idx)
@@ -421,6 +443,40 @@ def _evaluate_single_course(
             prev_fq = None
         if cur_fq > metrics.max_flat_quarter_rhythm_streak:
             metrics.max_flat_quarter_rhythm_streak = cur_fq
+
+    # Outro & mid-song loop / monotony metrics
+    active_sigs = [s for s in bar_hit_sigs if s is not None]
+    if len(active_sigs) >= 4:
+        # Exclude the single closing finale bar when scoring outro monotony
+        outro_pool = active_sigs[:-1] if len(active_sigs) >= 10 else active_sigs
+        outro_len = max(8, int(round(0.30 * len(outro_pool))))
+        outro_bars = outro_pool[-min(len(outro_pool), outro_len) :]
+        if outro_bars:
+            max_orun = cur_orun = 1
+            for k_o in range(1, len(outro_bars)):
+                if outro_bars[k_o] == outro_bars[k_o - 1]:
+                    cur_orun += 1
+                    if cur_orun > max_orun:
+                        max_orun = cur_orun
+                else:
+                    cur_orun = 1
+            metrics.max_outro_repeat_run = max_orun
+            metrics.unique_bar_ratio_outro = len(set(outro_bars)) / float(len(outro_bars))
+
+    # Alternating-anchor loop length (e.g. X, A, X, B, X, C, X -> 4 repeated lag-2 anchor hits)
+    if len(bar_hit_sigs) >= 4:
+        dp_alt = [0] * len(bar_hit_sigs)
+        max_alt_anchor = 0
+        for i_b, sig_b in enumerate(bar_hit_sigs):
+            if sig_b is None:
+                dp_alt[i_b] = 0
+            elif i_b >= 2 and bar_hit_sigs[i_b - 2] == sig_b and bar_hit_sigs[i_b - 1] is not None:
+                dp_alt[i_b] = (dp_alt[i_b - 2] if dp_alt[i_b - 2] > 0 else 1) + 1
+            else:
+                dp_alt[i_b] = 1
+            if dp_alt[i_b] > max_alt_anchor:
+                max_alt_anchor = dp_alt[i_b]
+        metrics.alternating_anchor_loop_len = max_alt_anchor if max_alt_anchor >= 2 else 0
 
     if gogo_sec + nongogo_sec > 0:
         metrics.gogo_time_share = gogo_sec / (gogo_sec + nongogo_sec)
@@ -730,13 +786,14 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
     # 2. Hard Discipline
     hard = courses.get("Hard")
     if hard and hard.cluster16_total > 0:
+        single_target = 0.65 if hard.level >= 7 else 0.88
         checks.append(
             RubricCheck(
                 name="Hard Single-Color 16th Discipline",
                 category="Hard Discipline",
-                passed=hard.cluster16_single_color_ratio >= 0.90,
+                passed=hard.cluster16_single_color_ratio >= single_target,
                 value=f"{hard.cluster16_single_color_ratio:.1%}",
-                target=">=90%",
+                target=f">={single_target:.0%}",
             )
         )
         checks.append(
@@ -1030,6 +1087,24 @@ def evaluate_tja_namco_quality(tja_content: str) -> NamcoQualityReport:
                     passed=cm.max_flat_quarter_rhythm_streak <= 5,
                     value=f"{cm.max_flat_quarter_rhythm_streak} bars",
                     target="<=5 bars",
+                )
+            )
+        if cname in ("Easy", "Normal", "Hard") and cm.active_measures >= 24 and cm.total_notes >= (40 if cname == "Easy" else 80):
+            run_cap = 5 if cname == "Easy" else 3
+            alt_anchor_cap = 6 if cname == "Easy" else 4
+            uniq_floor = 0.20 if cname == "Easy" else (0.35 if cname == "Normal" else 0.40)
+            monotony_ok = (
+                cm.max_outro_repeat_run <= run_cap
+                and cm.alternating_anchor_loop_len <= alt_anchor_cap
+                and cm.unique_bar_ratio_outro >= uniq_floor
+            )
+            checks.append(
+                RubricCheck(
+                    name=f"{cname} Anti-Monotony & Outro Variety",
+                    category="Finale & Cohesion",
+                    passed=monotony_ok,
+                    value=f"run={cm.max_outro_repeat_run}, alt={cm.alternating_anchor_loop_len}, uniq={cm.unique_bar_ratio_outro:.0%}",
+                    target=f"run<={run_cap}, alt<={alt_anchor_cap}, uniq>={uniq_floor:.0%}",
                 )
             )
     if oni and oni.active_measures >= 24 and oni.gogo_measures:

@@ -23,6 +23,87 @@ CHART_STYLES = (
     "Strict Spectral",  # Pure spectral onset-to-note mapping without pattern sculpting
 )
 
+CREATIVITY_LEVELS = ("Safe", "Balanced", "Creative")
+
+
+@dataclass(frozen=True)
+class CreativityProfile:
+    """Unified creativity parameters shared across ML Transformer and Procedural generators."""
+
+    name: str
+    ml_temperature: float
+    ml_top_p: float
+    hard_mixed_min_level: int
+    hard_mixed_ratio_range: Tuple[float, float]
+    verse_symmetry_mode: str  # "tight" | "rhythm_only" | "off"
+    allow_intra_verse_aaa: bool
+    verse_anti_loop_scale: float
+    oni_motif_variation: float
+    proc_verse_staleness_scale: float
+    proc_verse_syncopation_bonus: float
+    proc_verse_group_lock: str  # "tight" | "relaxed" | "off"
+    proc_verse_color_clone: bool
+
+
+CREATIVITY_PROFILES: Dict[str, CreativityProfile] = {
+    "Safe": CreativityProfile(
+        name="Safe",
+        ml_temperature=0.78,
+        ml_top_p=0.88,
+        hard_mixed_min_level=7,
+        hard_mixed_ratio_range=(0.10, 0.15),
+        verse_symmetry_mode="tight",
+        allow_intra_verse_aaa=True,
+        verse_anti_loop_scale=0.85,
+        oni_motif_variation=0.85,
+        proc_verse_staleness_scale=0.75,
+        proc_verse_syncopation_bonus=-0.04,
+        proc_verse_group_lock="tight",
+        proc_verse_color_clone=True,
+    ),
+    "Balanced": CreativityProfile(
+        name="Balanced",
+        ml_temperature=0.95,
+        ml_top_p=0.92,
+        hard_mixed_min_level=7,
+        hard_mixed_ratio_range=(0.18, 0.30),
+        verse_symmetry_mode="rhythm_only",
+        allow_intra_verse_aaa=True,
+        verse_anti_loop_scale=1.00,
+        oni_motif_variation=1.00,
+        proc_verse_staleness_scale=1.05,
+        proc_verse_syncopation_bonus=0.04,
+        proc_verse_group_lock="relaxed",
+        proc_verse_color_clone=False,
+    ),
+    "Creative": CreativityProfile(
+        name="Creative",
+        ml_temperature=1.08,
+        ml_top_p=0.95,
+        hard_mixed_min_level=6,
+        hard_mixed_ratio_range=(0.25, 0.35),
+        verse_symmetry_mode="off",
+        allow_intra_verse_aaa=False,
+        verse_anti_loop_scale=1.35,
+        oni_motif_variation=1.25,
+        proc_verse_staleness_scale=1.45,
+        proc_verse_syncopation_bonus=0.10,
+        proc_verse_group_lock="off",
+        proc_verse_color_clone=False,
+    ),
+}
+
+
+def get_creativity_profile(creativity: Optional[str]) -> CreativityProfile:
+    """Resolve a Creativity preset name ('Safe' | 'Balanced' | 'Creative') cleanly."""
+    if not creativity:
+        return CREATIVITY_PROFILES["Balanced"]
+    key = creativity.strip().lower()
+    for name, profile in CREATIVITY_PROFILES.items():
+        if name.lower() == key:
+            return profile
+    return CREATIVITY_PROFILES["Balanced"]
+
 
 @dataclass(frozen=True)
 class DifficultyPreset:
@@ -172,6 +253,8 @@ class ChartConfig:
     difficulties: List[str] = field(default_factory=lambda: list(DIFFICULTY_ORDER))
     # Charting style controlling fun-factor pattern sculpting
     chart_style: str = "Arcade Fun"
+    # Unified creativity preset ("Safe" | "Balanced" | "Creative") for ML & Procedural generators
+    creativity: str = "Balanced"
     # Stem separation mode: "demucs" (High Quality 4-stem with HPSS fallback) or "fast" (HPSS CPU-only)
     stem_mode: str = "demucs"
     # Enable automatic #GOGOSTART / #GOGOEND climax sections on chorus/drops
@@ -194,9 +277,9 @@ class ChartConfig:
     level_overrides: Dict[str, int] = field(default_factory=dict)
     genre: str = "Variety"
     subdivisions_per_measure: int = 16
-    # Optional ML Transformer checkpoint override & sampling temperature
+    # Optional ML Transformer checkpoint override & explicit sampling temperature override (None = use creativity preset)
     ml_model_path: Optional[Path] = None
-    ml_temperature: float = 0.80
+    ml_temperature: Optional[float] = None
 
 
 @dataclass

@@ -12,6 +12,7 @@ from yt_to_tja.config import (
     ChartConfig,
     DifficultyPreset,
     GridStepFeature,
+    get_creativity_profile,
 )
 
 
@@ -435,10 +436,24 @@ def _fit_half_measure_template(
     recent_masks: Sequence[str] = (),
     favor_five_note: bool = False,
     favor_seven_note: bool = False,
+    creativity: str = "Balanced",
 ) -> str:
     """Select the highest-scoring official Namco 8-step half-measure rhythmic template with freshness variety."""
     best_mask = "00000000"
     best_score = -1e9
+    c_prof = get_creativity_profile(creativity)
+    verse_stale = 1.0 if in_gogo else c_prof.proc_verse_staleness_scale
+    syncopated_oni_masks = {
+        "10001010",
+        "00101010",
+        "10010010",
+        "10110110",
+        "10010111",
+        "00111110",
+        "10101110",
+        "10111010",
+        "00001010",
+    }
 
     downbeat_boost = 0.24 if (is_first_half and measure_energy >= 0.12) else 0.06
     stream_boost = 0.16 if style == "Stream Heavy" else 0.0
@@ -457,6 +472,8 @@ def _fit_half_measure_template(
         score = gogo_bonus if in_gogo else verse_bonus
         if is_16th:
             score += stream_boost + turnaround_boost
+        if (not in_gogo) and mask in syncopated_oni_masks:
+            score += c_prof.proc_verse_syncopation_bonus
 
         # Explicitly showcase classic 5-note compounds & odd 7-note climaxes (8-note streams kept rare on Oni!)
         if favor_five_note and mask in ("11111000", "11111010", "10111110", "00111110", "11101110"):
@@ -471,12 +488,13 @@ def _fit_half_measure_template(
         # Penalizes cookie-cutter back-to-back identical halves without fighting A-B-A-B 2-bar phrasing!
         if recent_masks and mask != "00000000":
             if recent_masks[-1] == mask:
-                score -= 0.26
+                score -= 0.26 * verse_stale
             if len(recent_masks) >= 2 and recent_masks[-2] == mask and recent_masks[-1] == mask:
-                score -= 0.36
+                score -= 0.36 * verse_stale
             # Reward authentic 2-bar call-and-response echo (4 halves = 2 measures ago!)
             if len(recent_masks) >= 4 and recent_masks[-4] == mask and recent_masks[-1] != mask:
-                score += 0.12
+                echo_bonus = 0.12 if in_gogo else (0.14 if c_prof.name == "Safe" else (0.08 if c_prof.name == "Balanced" else 0.0))
+                score += echo_bonus
 
         for j, ch in enumerate(mask):
             raw_sig = float(half_signals[j])
@@ -730,6 +748,7 @@ def _build_master_oni_rhythm_masks(
                     False,
                     recent_masks=recent_halves,
                     favor_five_note=favor_five_h1,
+                    creativity=config.creativity,
                 )
                 if h1_mask[0] == "0" and float(h1_sigs[0]) >= max(0.28, local_tau * 0.55):
                     h1_mask = "1" + h1_mask[1:]
@@ -750,6 +769,7 @@ def _build_master_oni_rhythm_masks(
                     recent_masks=recent_halves + [h1_mask],
                     favor_five_note=favor_five_h2,
                     favor_seven_note=favor_seven_h2,
+                    creativity=config.creativity,
                 )
 
             recent_halves.append(h1_mask)
@@ -787,13 +807,22 @@ def _build_master_oni_rhythm_masks(
             masks.append(full_mask)
 
         # Bounded Phrase Group Motif Memory: links Chorus 1 <-> Chorus 2, Verse 1 <-> Verse 2, and exact 4/8-bar repeats
-        # while NEVER collapsing bars 1/2/3 inside a phrase into cookie-cutter clones!
+        # while scaling verse phrase-group strictness by Creativity preset and keeping Go-Go chorus hooks cohesive.
+        c_prof = get_creativity_profile(config.creativity)
         group_anchor: Dict[int, int] = {}
         group_clone_counts: Dict[int, int] = {}
         max_group_clones = max(16, int(round(num_measures * 0.28)))
         for m in range(num_measures):
             if has_roll[m] or masks[m] == "0" * subdivisions:
                 continue
+            in_gogo_m = m in gogo_measure_set
+            # In Creative mode, skip verbatim non-Go-Go verse cloning so verses rotate organically
+            if (not in_gogo_m) and c_prof.proc_verse_group_lock == "off":
+                continue
+            verse_sim_thresh = 0.86 if c_prof.proc_verse_group_lock == "tight" else 0.92
+            eff_clone_cap = max_group_clones if in_gogo_m else (
+                max_group_clones if c_prof.proc_verse_group_lock == "tight" else max(8, max_group_clones // 2)
+            )
             ref: Optional[int] = None
             sim_val = 0.0
             chosen_gid: Optional[int] = None
@@ -804,10 +833,11 @@ def _build_master_oni_rhythm_masks(
                     cand_ref = group_anchor[gid]
                     if (
                         (m - cand_ref) >= 4
-                        and group_clone_counts.get(gid, 0) < max_group_clones
+                        and group_clone_counts.get(gid, 0) < eff_clone_cap
                         and not has_roll[cand_ref]
                         and masks[cand_ref] != "0" * subdivisions
-                        and (m in gogo_measure_set) == (cand_ref in gogo_measure_set)
+                        and in_gogo_m == (cand_ref in gogo_measure_set)
+                        and (in_gogo_m or (not has_sims) or sim_scores[m] >= verse_sim_thresh)
                     ):
                         ref = cand_ref
                         sim_val = max(0.88, sim_scores[m] if has_sims else 0.88)
@@ -815,14 +845,15 @@ def _build_master_oni_rhythm_masks(
                 else:
                     group_anchor[gid] = m
 
-            if ref is None and has_sims and sim_refs[m] is not None and sim_scores[m] >= 0.88:
+            req_sim = 0.88 if in_gogo_m else verse_sim_thresh
+            if ref is None and has_sims and sim_refs[m] is not None and sim_scores[m] >= req_sim:
                 cand_ref = sim_refs[m]
                 if (
                     cand_ref is not None
                     and 0 <= cand_ref <= m - 4
                     and not has_roll[cand_ref]
                     and masks[cand_ref] != "0" * subdivisions
-                    and (m in gogo_measure_set) == (cand_ref in gogo_measure_set)
+                    and in_gogo_m == (cand_ref in gogo_measure_set)
                 ):
                     ref = cand_ref
                     sim_val = sim_scores[m]
@@ -1101,7 +1132,10 @@ def _reduce_oni_masks_hierarchically(
         """
         best_mask = "00000000"
         best_score = -1e9
+        c_prof = get_creativity_profile(config.creativity)
+        verse_stale = 1.0 if in_gogo else c_prof.proc_verse_staleness_scale
         quarter_only_masks = ("10001000", "10000000", "00001000")
+        syncopated_norm_masks = ("10001010", "00101010", "00001010")
         recent_q_streak = 0
         for rm in reversed(recent_halves[-4:]):
             if rm in quarter_only_masks:
@@ -1122,20 +1156,22 @@ def _reduce_oni_masks_hierarchically(
             score = gogo_bonus if in_gogo else verse_bonus
             if is_turnaround and mask in ("10101000", "00101010", "10101010"):
                 score += 0.10
+            if (not in_gogo) and mask in syncopated_norm_masks:
+                score += c_prof.proc_verse_syncopation_bonus
 
             # Strongly penalize repeating pure quarter-note pulses (>1 half in a row) so metronomes can't loop
             if mask in quarter_only_masks and recent_q_streak >= 1:
-                score -= 0.28 * recent_q_streak
+                score -= 0.28 * recent_q_streak * verse_stale
                 if mask == "10001000" and recent_q_streak >= 2:
-                    score -= 0.35
+                    score -= 0.35 * verse_stale
 
             # Anti-staleness freshness across recent 4 halves
             if recent_halves and mask != "00000000":
                 recent_hits = sum(1 for rm in recent_halves[-4:] if rm == mask)
                 if recent_hits >= 1:
-                    score -= 0.22 * recent_hits
+                    score -= 0.22 * recent_hits * verse_stale
                 if recent_halves[-1] == mask:
-                    score -= 0.14
+                    score -= 0.14 * verse_stale
 
             for j in (0, 2, 4, 6):
                 raw_sig = float(half_sig[j])

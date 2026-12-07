@@ -3,41 +3,157 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import unicodedata
 import zipfile
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 class DependencyError(RuntimeError):
     """Raised when a required external binary (such as ffmpeg) is missing."""
 
 
-def check_ffmpeg(require_ffprobe: bool = False) -> str:
-    """Verify that ffmpeg is available in the system PATH.
+def _prepend_to_path(directory: Path) -> None:
+    """Prepend `directory` to `os.environ['PATH']` cleanly without duplicates."""
+    dir_str = str(directory)
+    current = os.environ.get("PATH", "")
+    parts = [p for p in current.split(os.pathsep) if p]
+    norm_target = os.path.normcase(os.path.normpath(dir_str))
+    existing_norms = {os.path.normcase(os.path.normpath(p)) for p in parts}
+    if norm_target not in existing_norms:
+        os.environ["PATH"] = dir_str + (os.pathsep + current if current else "")
 
-    Returns the resolved path to ffmpeg, or raises DependencyError with clear
-    installation instructions if missing.
+
+def _windows_ffmpeg_candidate_dirs() -> List[Path]:
+    """Return common Windows FFmpeg install locations in priority order."""
+    candidates: List[Path] = [Path(r"C:\Program Files\ShareX")]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "Microsoft" / "WinGet" / "Links")
+        candidates.append(Path(local_app) / "Microsoft" / "WinGet" / "Packages")
+    candidates.append(Path(r"C:\ffmpeg\bin"))
+    user_prof = os.environ.get("USERPROFILE")
+    home_dir = Path(user_prof) if user_prof else Path.home()
+    candidates.append(home_dir / "scoop" / "shims")
+    candidates.append(Path(r"C:\ProgramData\chocolatey\bin"))
+    return candidates
+
+
+def _find_binary_in_dir(
+    directory: Path,
+    binary_names: Sequence[str],
+    recursive_depth: int = 0,
+) -> Optional[Path]:
+    """Find the first matching executable file inside `directory` (optionally bounded recursive)."""
+    if not directory.exists() or not directory.is_dir():
+        return None
+    for name in binary_names:
+        direct = directory / name
+        if direct.is_file():
+            return direct
+    if recursive_depth <= 0:
+        return None
+    # Bounded breadth-first scan for WinGet Packages nested `*/ffmpeg-*/bin/ffmpeg.exe`
+    frontier: List[Tuple[Path, int]] = [(directory, 0)]
+    while frontier:
+        cur_dir, depth = frontier.pop(0)
+        if depth >= recursive_depth:
+            continue
+        try:
+            entries = sorted(cur_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            for name in binary_names:
+                cand = entry / name
+                if cand.is_file():
+                    return cand
+            if depth + 1 < recursive_depth:
+                frontier.append((entry, depth + 1))
+    return None
+
+
+def _discover_ffmpeg_binary(
+    binary_stem: str = "ffmpeg",
+    extra_dirs: Optional[Sequence[Path]] = None,
+) -> Optional[Path]:
+    """Probe FFMPEG_PATH, PATH, and common Windows install directories for ffmpeg/ffprobe."""
+    names: Tuple[str, ...] = (f"{binary_stem}.exe", binary_stem) if os.name == "nt" else (binary_stem, f"{binary_stem}.exe")
+
+    # 1. Explicit FFMPEG_PATH override (file path or directory)
+    env_override = (os.environ.get("FFMPEG_PATH") or "").strip().strip('"')
+    if env_override:
+        p = Path(env_override)
+        if p.is_file():
+            if binary_stem == "ffmpeg":
+                _prepend_to_path(p.parent)
+                return p
+            sib = _find_binary_in_dir(p.parent, names, recursive_depth=0)
+            if sib:
+                _prepend_to_path(sib.parent)
+                return sib
+        elif p.is_dir():
+            found = _find_binary_in_dir(p, names, recursive_depth=1)
+            if found:
+                _prepend_to_path(found.parent)
+                return found
+
+    # 2. Existing system PATH
+    which_hit = shutil.which(binary_stem)
+    if which_hit:
+        return Path(which_hit)
+
+    # 3. Fallback search directories (Windows common install roots + any caller-supplied dirs)
+    search_dirs: List[Path] = list(extra_dirs) if extra_dirs is not None else _windows_ffmpeg_candidate_dirs()
+    for d in search_dirs:
+        is_winget_pkg = d.name.lower() == "packages" and "winget" in str(d).lower()
+        found = _find_binary_in_dir(d, names, recursive_depth=3 if is_winget_pkg else 0)
+        if found:
+            _prepend_to_path(found.parent)
+            return found
+
+    return None
+
+
+def check_ffmpeg(require_ffprobe: bool = False) -> str:
+    """Verify that ffmpeg is available via FFMPEG_PATH, PATH, or common install directories.
+
+    When discovered outside PATH, prepends its directory to `os.environ['PATH']` cleanly
+    so subprocesses (`ffmpeg`, `ffprobe`, `yt-dlp`) find it automatically.
+    Returns the resolved path to ffmpeg, or raises DependencyError with clear instructions.
     """
-    ffmpeg_path = shutil.which("ffmpeg")
-    if not ffmpeg_path:
+    ffmpeg_found = _discover_ffmpeg_binary("ffmpeg")
+    if not ffmpeg_found:
         raise DependencyError(
-            "FFmpeg was not found in your system PATH. YT-to-TJA requires FFmpeg to "
-            "convert audio to 44100 Hz stereo Ogg Vorbis (.ogg).\n"
+            "FFmpeg was not found via FFMPEG_PATH, system PATH, or standard install directories. "
+            "YT-to-TJA requires FFmpeg to convert audio to 44100 Hz stereo Ogg Vorbis (.ogg).\n"
             "Install it via:\n"
             "  - Ubuntu/Debian: sudo apt-get install ffmpeg\n"
             "  - macOS:         brew install ffmpeg\n"
-            "  - Windows:       winget install Gyan.FFmpeg (then restart your terminal)"
+            "  - Windows:       winget install Gyan.FFmpeg (or set FFMPEG_PATH to your ffmpeg.exe)"
         )
-    if require_ffprobe and not shutil.which("ffprobe"):
-        raise DependencyError(
-            "ffprobe was not found in your system PATH (normally bundled with FFmpeg). "
-            "Please reinstall FFmpeg and ensure both ffmpeg and ffprobe are on PATH."
-        )
-    return ffmpeg_path
+    if require_ffprobe:
+        ffprobe_found = _discover_ffmpeg_binary("ffprobe")
+        if not ffprobe_found:
+            # Also check immediately next to the discovered ffmpeg binary
+            sib_probe = _find_binary_in_dir(
+                ffmpeg_found.parent,
+                ("ffprobe.exe", "ffprobe") if os.name == "nt" else ("ffprobe", "ffprobe.exe"),
+            )
+            if sib_probe:
+                _prepend_to_path(sib_probe.parent)
+            else:
+                raise DependencyError(
+                    "ffprobe was not found in your system PATH or alongside FFmpeg. "
+                    "Please reinstall FFmpeg and ensure both ffmpeg and ffprobe are available."
+                )
+    return str(ffmpeg_found)
 
 
 def sanitize_filename(name: str, max_length: int = 80, fallback: str = "untitled_song") -> str:
