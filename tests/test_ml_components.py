@@ -2579,6 +2579,85 @@ def test_train_eval_autoregressive_passes_bpm_level_and_reconciles(tmp_path: Pat
     assert reconcile_calls == [(190.0, {"Easy": 3, "Normal": 5, "Hard": 7, "Oni": 9})]
 
 
+def test_global_gogo_head_padded_batch_matches_unbatched_inference():
+    """Batched Stage-2 forward_bars with valid_bar_mask must match B=1 inference with zero conv bleed."""
+    from yt_to_tja.ml.model import GlobalGoGoHead
+
+    torch.manual_seed(7)
+    head = GlobalGoGoHead(d_model=64, hidden=64, dropout=0.0).eval()
+
+    m_short, m_long = 20, 52
+    ba_short = torch.randn(1, m_short, GlobalGoGoHead.AUX_DIM)
+    ba_long = torch.randn(1, m_long, GlobalGoGoHead.AUX_DIM)
+
+    with torch.no_grad():
+        logits_single = head.forward_bars(None, ba_short, valid_bar_mask=None)
+
+        # Batch the short song with a longer song and verify even padded positions cannot bleed into bound_conv3/7
+        ba_batch = torch.zeros(2, m_long, GlobalGoGoHead.AUX_DIM)
+        ba_batch[0, :m_short] = ba_short[0]
+        ba_batch[0, m_short:] = 5.0  # hostile non-zero padding to stress mask isolation
+        ba_batch[1] = ba_long[0]
+
+        vmask = torch.zeros(2, m_long, dtype=torch.bool)
+        vmask[0, :m_short] = True
+        vmask[1, :m_long] = True
+
+        logits_batch = head.forward_bars(None, ba_batch, valid_bar_mask=vmask)
+
+    assert logits_batch.shape == (2, m_long, 1)
+    assert torch.allclose(logits_batch[0, :m_short], logits_single[0], atol=1e-5)
+
+
+def test_global_gogo_head_stem_dropout_matches_fast_mode_inference():
+    """Stage-2 stem dropout mask must exactly match extract_bar_aux under --stem-mode fast (zeroed stems)."""
+    from yt_to_tja.ml import BASE_AUDIO_FEAT_DIM
+    from yt_to_tja.ml.model import GlobalGoGoHead
+
+    torch.manual_seed(11)
+    num_bars, pool = 24, 48
+    T = num_bars * pool
+    audio_with_stems = torch.randn(1, T, AUDIO_FEAT_DIM)
+    audio_fast = audio_with_stems.clone()
+    audio_fast[:, :, BASE_AUDIO_FEAT_DIM:] = 0.0
+
+    cont = torch.zeros(1, T, 3)
+    cont[0, :, 0] = 0.2
+    cont[0, :, 2] = torch.linspace(0.0, 1.0, T)
+
+    ba_stems = GlobalGoGoHead.extract_bar_aux(
+        audio_feats=audio_with_stems,
+        cont_feats=cont,
+        num_bars=num_bars,
+        pool=pool,
+        batch_size=1,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    ba_fast = GlobalGoGoHead.extract_bar_aux(
+        audio_feats=audio_fast,
+        cont_feats=cont,
+        num_bars=num_bars,
+        pool=pool,
+        batch_size=1,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+
+    ba_dropped = GlobalGoGoHead.mask_stem_bar_aux(ba_stems)
+    assert torch.allclose(ba_dropped, ba_fast, atol=1e-6)
+    assert torch.all(ba_fast[:, :, 63:71] == 0.5)
+    assert torch.all(ba_fast[:, :, 92:96] == 0.0)
+    assert torch.all(ba_fast[:, :, 100:104] == 0.0)
+    # Mix features & mix ranks/deltas must remain intact
+    assert torch.allclose(ba_dropped[:, :, :4], ba_stems[:, :, :4])
+    assert torch.allclose(ba_dropped[:, :, 62], ba_stems[:, :, 62])
+    assert torch.allclose(ba_dropped[:, :, 71], ba_stems[:, :, 71])
+    assert torch.allclose(ba_dropped[:, :, 88:92], ba_stems[:, :, 88:92])
+    assert torch.allclose(ba_dropped[:, :, 96:100], ba_stems[:, :, 96:100])
+
+
+
 
 
 

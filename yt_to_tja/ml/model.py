@@ -348,7 +348,21 @@ class GlobalGoGoHead(nn.Module):
         lin = torch.linspace(0.0, 1.0, M, device=vals.device, dtype=vals.dtype).view(1, M, 1).expand(B, M, K)
         ranks = torch.empty_like(vals)
         ranks.scatter_(1, order, lin)
-        return ranks
+        # Constant channels (e.g. zeroed stems in --stem-mode fast or silent stems) get neutral 0.5 rank
+        spread = vals.amax(dim=1, keepdim=True) - vals.amin(dim=1, keepdim=True)
+        return torch.where(spread > 1e-6, ranks, torch.full_like(ranks, 0.5))
+
+    @staticmethod
+    def mask_stem_bar_aux(bar_aux: torch.Tensor) -> torch.Tensor:
+        """Simulate `--stem-mode fast` on precomputed `[..., 104]` `bar_aux` by clearing all Demucs slices."""
+        out = bar_aux.clone()
+        out[..., 4:20] = 0.0     # e_mean stem channels
+        out[..., 24:40] = 0.0    # e_max stem channels
+        out[..., 44:60] = 0.0    # e_std stem channels
+        out[..., 63:71] = 0.5    # stem percentile ranks (neutral tied rank)
+        out[..., 92:96] = 0.0    # stem 1-bar entry deltas (d_prev)
+        out[..., 100:104] = 0.0  # stem 1-bar exit deltas (d_next)
+        return out
 
     @staticmethod
     def extract_bar_aux(
@@ -475,10 +489,13 @@ class GlobalGoGoHead(nn.Module):
 
         if valid_bar_mask is not None:
             m_f = valid_bar_mask.to(x.dtype).unsqueeze(-1)  # [B, M, 1]
-            mean_x = (x * m_f).sum(dim=1, keepdim=True) / m_f.sum(dim=1, keepdim=True).clamp_min(1.0)
+            # Zero padded query outputs so they cannot bleed into bound_conv3 / bound_conv7
+            x = x * m_f
+            mean_x = x.sum(dim=1, keepdim=True) / m_f.sum(dim=1, keepdim=True).clamp_min(1.0)
+            x_rel = (x - mean_x) * m_f
         else:
             mean_x = x.mean(dim=1, keepdim=True)
-        x_rel = x - mean_x
+            x_rel = x - mean_x
 
         xt = x.transpose(1, 2)
         c3 = F.silu(self.bound_conv3(xt)).transpose(1, 2)
@@ -518,7 +535,7 @@ class TaikoChartTransformer(nn.Module):
 
         # Auxiliary song-level Go-Go Time predictor from bidirectional audio encoder
         if cfg.gogo_global_bigru:
-            # v3.1: full-song BiGRU + Demucs/progress/self-similarity chorus classifier
+            # v3.1: full-song 3-layer RoPE Transformer + 104-dim Demucs/progress/self-similarity chorus classifier
             self.gogo_head: nn.Module = GlobalGoGoHead(
                 d_model=d,
                 hidden=min(128, max(64, cfg.gogo_bar_dim // 2)),
@@ -707,7 +724,7 @@ class TaikoChartTransformer(nn.Module):
 
         enc_out = (enc_acc / weight_acc.clamp_min(1e-6)[:, :, None]).to(dtype)
         if self.cfg.gogo_global_bigru:
-            # Run full-song GlobalGoGoHead ONCE across all measures so BiGRU & self-similarity see the entire song!
+            # Run full-song GlobalGoGoHead ONCE across all measures so the bar RoPE Transformer & self-similarity see the entire song!
             gogo_logits = self._predict_gogo(enc_out, audio_feats=audio_feats, cont_feats=cont_feats).to(dtype)
         else:
             gogo_logits = (gogo_acc / weight_acc.clamp_min(1e-6)).to(dtype)

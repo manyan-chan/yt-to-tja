@@ -1083,10 +1083,11 @@ def train(args: argparse.Namespace) -> None:
 def train_gogo_stage2(args: argparse.Namespace) -> None:
     """Stage-2 full-song Go-Go head training on frozen encoder/decoder weights.
 
-    Precomputes full-song bar-pooled frozen `enc_out` + 25-dim audio/Demucs/progress/self-similarity
-    cues once per unique song (eliminating 4-5x course duplication), then trains a regularized
-    `GlobalGoGoHead` (2-layer BiGRU + boundary conv) over full songs with Focal + Soft-Dice loss.
-    Preserves exact Stage-1 note_loss / onsetF1 / DK_acc while dramatically lifting full-song Go-Go F1.
+    Precomputes full-song 104-dim bar-level audio/Demucs/progress/self-similarity cues once per
+    unique song (eliminating 4-5x course duplication), then trains a regularized `GlobalGoGoHead`
+    (3-layer bar-level RoPE Transformer + multi-scale boundary convs) over full songs with
+    Focal + Soft-Dice loss. Preserves exact Stage-1 note_loss / onsetF1 / DK_acc while
+    dramatically lifting full-song Go-Go F1.
     """
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -1208,11 +1209,9 @@ def train_gogo_stage2(args: argparse.Namespace) -> None:
             m = ba.shape[0]
             ba_f = ba.clone()
             if is_train:
-                if random.random() < 0.12:
-                    # Drop Demucs stem channels occasionally for --stem-mode fast robustness
-                    ba_f[:, 4:20] = 0.0
-                    ba_f[:, 24:40] = 0.0
-                    ba_f[:, 44:60] = 0.0
+                if random.random() < float(getattr(args, "stem_dropout_prob", 0.12)):
+                    # Simulate --stem-mode fast (zero Demucs stats/deltas + neutral 0.5 stem ranks)
+                    ba_f = GlobalGoGoHead.mask_stem_bar_aux(ba_f)
                 else:
                     ba_f[:, :62] = ba_f[:, :62] * random.uniform(0.92, 1.08) + torch.randn_like(ba_f[:, :62]) * 0.04
             ba_pad[i, :m] = ba_f
