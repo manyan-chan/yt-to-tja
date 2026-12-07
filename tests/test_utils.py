@@ -49,10 +49,26 @@ def test_check_ffmpeg_present():
 
 
 def test_check_ffmpeg_missing_error(monkeypatch):
+    monkeypatch.delenv("FFMPEG_PATH", raising=False)
     monkeypatch.setattr("shutil.which", lambda _: None)
+    monkeypatch.setattr("yt_to_tja.utils._windows_ffmpeg_candidate_dirs", lambda: [])
     with pytest.raises(DependencyError) as exc_info:
         check_ffmpeg()
     assert "FFmpeg was not found in your system PATH" in str(exc_info.value)
+
+
+def test_discover_ffmpeg_binary_ignores_bogus_ffmpeg_path_file(tmp_path: Path, monkeypatch):
+    from yt_to_tja.utils import _discover_ffmpeg_binary
+
+    bogus = tmp_path / "readme.txt"
+    bogus.write_text("not an ffmpeg executable", encoding="utf-8")
+
+    monkeypatch.setenv("FFMPEG_PATH", str(bogus))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("shutil.which", lambda _: None)
+
+    assert _discover_ffmpeg_binary("ffmpeg", extra_dirs=[]) is None
+    assert _discover_ffmpeg_binary("ffprobe", extra_dirs=[]) is None
 
 
 def test_zip_song_folder(tmp_path: Path):

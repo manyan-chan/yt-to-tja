@@ -1915,7 +1915,7 @@ def test_creativity_cli_presets_verse_symmetry_and_hard_mixed_bands():
     assert t_cre[4 * 48 + 12] == TOK_EMPTY  # Creative skipped cross-verse copying completely
     assert t_cre[12 * 48 + 0] == TOK_DON   # Creative STILL preserved Go-Go chorus hook!
 
-    # 3. Hard Lv 6 stays single-color in Balanced, but unlocks ~25-35% mixed 16ths in Creative
+    # 3. Hard Lv 6 stays single-color in Balanced, and caps Creative Lv 6 mixed 16ths <= 12% (>=88% single-color)
     nm_h = 40
     T_h = nm_h * 48
     feats_h = np.full((T_h, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
@@ -1939,7 +1939,161 @@ def test_creativity_cli_presets_verse_symmetry_and_hard_mixed_bands():
     pol_cre6 = _polish_ml_course_tokens(hard_raw, "Hard", nm_h, feats_h, [(16, 27)], ChartConfig(creativity="Creative", drumroll_sensitivity=0.0), course_level=6)
     cls_cre6 = _find_16th_clusters(pol_cre6)
     mixed_cre6 = sum(1 for cl in cls_cre6 if len({0 if pol_cre6[t] in (TOK_DON, TOK_BIG_DON) else 1 for t in cl}) > 1)
-    assert mixed_cre6 >= 3, f"Expected Creative Hard Lv6 to unlock mixed 16th combos, got {mixed_cre6}/{len(cls_cre6)}"
+    single_cre6_ratio = (len(cls_cre6) - mixed_cre6) / float(len(cls_cre6))
+    assert mixed_cre6 >= 1, f"Expected Creative Hard Lv6 to allow <=12% mixed 16th accents, got {mixed_cre6}/{len(cls_cre6)}"
+    assert single_cre6_ratio >= 0.88, f"Creative Hard Lv6 dropped below 88% single-color: {single_cre6_ratio:.1%}"
+
+
+def test_hard_lv6_creative_balanced_and_post_reconcile_mixed_16th_consistency():
+    from yt_to_tja.evaluator import evaluate_tja_namco_quality
+    from yt_to_tja.ml.inference import assemble_tja_from_tokens
+    from yt_to_tja.ml.polish import _find_16th_clusters, _reconcile_ml_course_suite
+
+    nm = 48
+    T = nm * 48
+    feats = np.full((T, AUDIO_FEAT_DIM), 0.5, dtype=np.float32)
+    feats[:, 144:192] = 0.8
+    feats[:, -4] = 0.78
+    feats[:, -3] = 0.55
+    feats[:, -1] = 0.50
+    gogo = [(16, 27)]
+
+    # Build Hard (heavily packed with mixed 112/221 clusters!) + Oni so suite reconciliation runs full Hard enrichment & repetition relief
+    hard_raw = np.zeros(T, dtype=np.int64)
+    oni_raw = np.zeros(T, dtype=np.int64)
+    for m in range(nm - 1):
+        b = m * 48
+        hard_raw[b] = TOK_DON
+        hard_raw[b + 12] = TOK_KA
+        if m % 2 == 0:
+            # All mixed 112/221 clusters in raw input to stress-test clamp + downstream enrichment/repetition relief
+            hard_raw[b + 24] = TOK_DON
+            hard_raw[b + 27] = TOK_DON
+            hard_raw[b + 30] = TOK_KA
+        else:
+            hard_raw[b + 24] = TOK_KA
+            hard_raw[b + 36] = TOK_DON
+        # Dense Oni so _enrich_hard_16th_combos triggers during suite reconciliation
+        for off in (0, 6, 12, 18, 24, 27, 30, 36, 42):
+            oni_raw[b + off] = TOK_DON if (off % 12 == 0) else TOK_KA
+    hard_raw[(nm - 1) * 48] = TOK_BIG_DON
+    oni_raw[(nm - 1) * 48] = TOK_BIG_DON
+
+    for mode in ("Creative", "Balanced"):
+        cfg = ChartConfig(
+            difficulties=["Hard", "Oni"],
+            creativity=mode,
+            drumroll_sensitivity=0.0,
+            level_overrides={"Hard": 6, "Oni": 8},
+        )
+        pol_h = _polish_ml_course_tokens(hard_raw, "Hard", nm, feats, gogo, cfg, bpm=150.0, course_level=6)
+        pol_o = _polish_ml_course_tokens(oni_raw, "Oni", nm, feats, gogo, cfg, bpm=150.0, course_level=8)
+        reconciled = _reconcile_ml_course_suite(
+            polished_map={"Hard": pol_h, "Oni": pol_o},
+            ordered_difficulties=["Hard", "Oni"],
+            num_measures=nm,
+            audio_feats_np=feats,
+            gogo_ranges=gogo,
+            config=cfg,
+            bpm=150.0,
+            course_levels={"Hard": 6, "Oni": 8},
+        )
+        cls = _find_16th_clusters(reconciled["Hard"])
+        assert cls
+        single_ratio = sum(
+            1 for cl in cls if len({0 if reconciled["Hard"][t] in (TOK_DON, TOK_BIG_DON) else 1 for t in cl}) == 1
+        ) / float(len(cls))
+        assert single_ratio >= 0.88, f"{mode} Hard Lv6 drifted below 88% after reconcile: {single_ratio:.1%}"
+        if mode == "Balanced":
+            assert single_ratio == 1.0, f"Balanced Hard Lv6 must be 100% single-color, got {single_ratio:.1%}"
+
+        tja_text, _ = assemble_tja_from_tokens(
+            course_tokens=reconciled,
+            ordered_difficulties=["Hard", "Oni"],
+            num_measures=nm,
+            bpm=150.0,
+            duration_sec=nm * (240.0 / 150.0),
+            offset_sec=0.0,
+            demo_start_sec=10.0,
+            title=f"Hard Lv6 {mode}",
+            artist="Test",
+            genre="Variety",
+            gogo_ranges=gogo,
+            config=cfg,
+        )
+        assert validate_tja(tja_text) == []
+        rep = evaluate_tja_namco_quality(tja_text)
+        by_name = {c.name: c for c in rep.checks}
+        assert by_name["Hard Single-Color 16th Discipline"].passed, (
+            f"{mode} Hard Lv6 failed evaluator: {by_name['Hard Single-Color 16th Discipline']}"
+        )
+
+    # Also verify dynamic level drop: tokens polished at conditioned Lv 7 (~30% mixed),
+    # then assembled with final dynamic LEVEL=6 -> assemble_tja_from_tokens clamps to >=88% single-color!
+    cfg_drop = ChartConfig(
+        difficulties=["Hard"],
+        creativity="Balanced",
+        drumroll_sensitivity=0.0,
+        level_overrides={"Hard": 6},
+    )
+    pol_h7 = _polish_ml_course_tokens(hard_raw, "Hard", nm, feats, gogo, ChartConfig(creativity="Balanced", drumroll_sensitivity=0.0), bpm=150.0, course_level=7)
+    tja_drop, _ = assemble_tja_from_tokens(
+        course_tokens={"Hard": pol_h7},
+        ordered_difficulties=["Hard"],
+        num_measures=nm,
+        bpm=150.0,
+        duration_sec=nm * (240.0 / 150.0),
+        offset_sec=0.0,
+        demo_start_sec=10.0,
+        title="Hard Lv7-to-Lv6 Drop",
+        artist="Test",
+        genre="Variety",
+        gogo_ranges=gogo,
+        config=cfg_drop,
+    )
+    assert validate_tja(tja_drop) == []
+    rep_drop = evaluate_tja_namco_quality(tja_drop)
+    by_name_drop = {c.name: c for c in rep_drop.checks}
+    assert by_name_drop["Hard Single-Color 16th Discipline"].passed, by_name_drop["Hard Single-Color 16th Discipline"]
+
+
+def test_gogo_fusion_me_plus_2_gap_never_exceeds_52_percent_ceiling():
+    from yt_to_tja.ml.inference import _fuse_gogo_ranges
+
+    # num_measures = 100 -> max_gogo_bars = int(0.52 * 100) = 52
+    # Existing ML spans: (4, 19) [16 bars] + (28, 47) [20 bars] = 36 bars (rem = 16)
+    # Candidate audio span starts at me + 2 = 49 -> (49, 64) [16 bars].
+    # Without the me+2 collision check, 36 + 16 = 52 passes pre-merge, then _merge_and_cap bridges bar 48 -> 53 bars (>52)!
+    nm = 100
+    max_cap = int(0.52 * nm)
+    probs = np.full(nm * 48, 0.35, dtype=np.float32)
+    energies = [0.85] * nm
+
+    fused = _fuse_gogo_ranges(
+        ml_ranges=[(4, 19), (28, 47)],
+        audio_ranges=[(49, 64)],
+        num_measures=nm,
+        gogo_probs=probs,
+        measure_energies=energies,
+        bpm=140.0,
+    )
+    total_bars = sum(e - s + 1 for s, e in fused)
+    assert total_bars <= max_cap, f"Go-Go fusion exceeded 52% ceiling ({total_bars} > {max_cap}): {fused}"
+
+    # Also verify under-covered (<18%) case with candidate at me + 2 near cap
+    nm2 = 50  # max_gogo_bars = 26
+    probs2 = np.full(nm2 * 48, 0.40, dtype=np.float32)
+    energies2 = [0.90] * nm2
+    fused2 = _fuse_gogo_ranges(
+        ml_ranges=[(4, 11)],  # 8 bars (16% < 18%)
+        audio_ranges=[(13, 30)],  # starts at me + 2 = 13, 18 bars -> 8 + 18 = 26, bridging bar 12 would be 27 > 26!
+        num_measures=nm2,
+        gogo_probs=probs2,
+        measure_energies=energies2,
+        bpm=140.0,
+    )
+    total_bars2 = sum(e - s + 1 for s, e in fused2)
+    assert total_bars2 <= int(0.52 * nm2), f"Under-covered fusion exceeded 52% ceiling ({total_bars2} > 26): {fused2}"
 
 
 def test_gogo_coverage_fusion_recovers_missed_chorus_and_respects_ceiling():

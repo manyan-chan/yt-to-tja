@@ -44,6 +44,7 @@ from yt_to_tja.ml.features import MultiScaleMelExtractor, build_grid_from_analys
 from yt_to_tja.ml.model import ModelConfig, TaikoChartTransformer
 from yt_to_tja.ml.polish import (
     _build_roll_mask,
+    _clamp_hard_mixed_16th_ratio,
     _color_of,
     _enforce_big_note_clearance_and_budget,
     _find_16th_clusters,
@@ -276,6 +277,18 @@ def _fuse_gogo_ranges(
                 merged_out[-1] = (merged_out[-1][0], max(merged_out[-1][1], e))
             else:
                 merged_out.append((s, e))
+        # Guarantee total Go-Go bars never exceed max_gogo_bars after gap-merging
+        total_b = sum(e - s + 1 for s, e in merged_out)
+        while total_b > max_gogo_bars and merged_out:
+            excess = total_b - max_gogo_bars
+            ls, le = merged_out[-1]
+            cur_len = le - ls + 1
+            if cur_len - excess >= min_len:
+                merged_out[-1] = (ls, le - excess)
+                total_b = max_gogo_bars
+            else:
+                merged_out.pop()
+                total_b -= cur_len
         return merged_out
 
     if not ml_ranges:
@@ -372,8 +385,8 @@ def _fuse_gogo_ranges(
         if snapped is None:
             continue
         cs, ce = snapped
-        # Ensure snapping didn't collide with existing spans
-        if any(not (ce < ms - 1 or cs > me + 1) for ms, me in fused):
+        # Ensure snapping didn't collide with or fall within the <=2-bar gap-merge window of existing spans
+        if any(not (ce < ms - 2 or cs > me + 2) for ms, me in fused):
             continue
         mean_eng = float(np.mean(bar_energy[cs : ce + 1])) if bar_energy is not None else 0.75
         mean_prob = float(np.mean(m_probs[cs : ce + 1])) if m_probs is not None else 0.35
@@ -399,8 +412,8 @@ def _fuse_gogo_ranges(
                 continue
             ce = cs + trim_len - 1
             span_len = ce - cs + 1
-        # Verify no collision with previously added candidates
-        if any(not (ce < ms - 1 or cs > me + 1) for ms, me in fused):
+        # Verify no collision or <=2-bar gap-merge bridge with previously added candidates
+        if any(not (ce < ms - 2 or cs > me + 2) for ms, me in fused):
             continue
         fused.append((cs, ce))
         ml_bars += span_len
@@ -475,9 +488,11 @@ def assemble_tja_from_tokens(
     prepared: List[Tuple[str, object, List[str], List[int], CourseStats, Tuple[int, int, int]]] = []
     raw_levels: Dict[str, int] = {}
 
-    for b_idx, diff_name in enumerate(ordered_difficulties):
+    def _prepare_course(
+        diff_name: str,
+        toks: np.ndarray,
+    ) -> Tuple[str, object, List[str], List[int], CourseStats, Tuple[int, int, int]]:
         preset = DEFAULT_DIFFICULTY_PRESETS[diff_name]
-        toks = course_tokens[diff_name]
         T = len(toks)
 
         # Extract balloon durations & fair hit counts
@@ -579,8 +594,6 @@ def assemble_tja_from_tokens(
             preset=preset,
             level_override=config.level_overrides.get(diff_name),
         )
-        raw_levels[diff_name] = final_level
-
         stats = CourseStats(
             course=diff_name,
             level=final_level,
@@ -601,9 +614,33 @@ def assemble_tja_from_tokens(
             balloon_hits=sum(balloons),
             preset=preset,
         )
-        prepared.append((diff_name, preset, chart_lines, balloons, stats, scoring_tuple))
+        return (diff_name, preset, chart_lines, balloons, stats, scoring_tuple)
+
+    for diff_name in ordered_difficulties:
+        entry = _prepare_course(diff_name, course_tokens[diff_name])
+        raw_levels[diff_name] = entry[4].level
+        prepared.append(entry)
 
     adj_levels = enforce_monotonic_course_levels(raw_levels, config.level_overrides)
+
+    # Guard against conditioned-vs-final dynamic Hard level mismatch: if final emitted Hard LEVEL < 7,
+    # ensure Hard 16th-cluster mixed ratio strictly obeys the Lv <= 6 rubric ceiling (>=88% single-color).
+    if "Hard" in adj_levels and adj_levels["Hard"] < 7:
+        for idx_p, entry in enumerate(prepared):
+            if entry[0] == "Hard":
+                hard_toks = course_tokens["Hard"].copy()
+                if _clamp_hard_mixed_16th_ratio(
+                    hard_toks,
+                    gogo_ranges=gogo_ranges,
+                    low_t=None,
+                    high_t=None,
+                    creativity=getattr(config, "creativity", "Balanced"),
+                    course_level=adj_levels["Hard"],
+                    ticks_per_meas=ticks_per_meas,
+                    allow_promote=False,
+                ):
+                    prepared[idx_p] = _prepare_course("Hard", hard_toks)
+                break
     for b_idx, (diff_name, preset, chart_lines, balloons, stats, scoring_tuple) in enumerate(prepared):
         final_level = adj_levels[diff_name]
         stats.level = final_level

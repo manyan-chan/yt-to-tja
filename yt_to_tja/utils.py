@@ -87,20 +87,25 @@ def _discover_ffmpeg_binary(
     names: Tuple[str, ...] = (f"{binary_stem}.exe", binary_stem) if os.name == "nt" else (binary_stem, f"{binary_stem}.exe")
 
     # 1. Explicit FFMPEG_PATH override (file path or directory)
+    valid_names_lower = {n.lower() for n in names}
+    ffmpeg_names_lower = {"ffmpeg.exe", "ffmpeg"}
     env_override = (os.environ.get("FFMPEG_PATH") or "").strip().strip('"')
     if env_override:
         p = Path(env_override)
         if p.is_file():
+            is_exec_ok = (os.name == "nt") or os.access(p, os.X_OK)
             if binary_stem == "ffmpeg":
-                _prepend_to_path(p.parent)
-                return p
-            sib = _find_binary_in_dir(p.parent, names, recursive_depth=0)
-            if sib:
-                _prepend_to_path(sib.parent)
-                return sib
+                if p.name.lower() in valid_names_lower and is_exec_ok:
+                    _prepend_to_path(p.parent)
+                    return p
+            elif p.name.lower() in ffmpeg_names_lower or p.name.lower() in valid_names_lower:
+                sib = p if (p.name.lower() in valid_names_lower and is_exec_ok) else _find_binary_in_dir(p.parent, names, recursive_depth=0)
+                if sib and ((os.name == "nt") or os.access(sib, os.X_OK)):
+                    _prepend_to_path(sib.parent)
+                    return sib
         elif p.is_dir():
             found = _find_binary_in_dir(p, names, recursive_depth=1)
-            if found:
+            if found and ((os.name == "nt") or os.access(found, os.X_OK)):
                 _prepend_to_path(found.parent)
                 return found
 
@@ -131,7 +136,7 @@ def check_ffmpeg(require_ffprobe: bool = False) -> str:
     ffmpeg_found = _discover_ffmpeg_binary("ffmpeg")
     if not ffmpeg_found:
         raise DependencyError(
-            "FFmpeg was not found via FFMPEG_PATH, system PATH, or standard install directories. "
+            "FFmpeg was not found in your system PATH, FFMPEG_PATH, or standard install directories. "
             "YT-to-TJA requires FFmpeg to convert audio to 44100 Hz stereo Ogg Vorbis (.ogg).\n"
             "Install it via:\n"
             "  - Ubuntu/Debian: sudo apt-get install ffmpeg\n"

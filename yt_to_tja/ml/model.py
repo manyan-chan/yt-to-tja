@@ -711,19 +711,17 @@ class TaikoChartTransformer(nn.Module):
                                     is_turn_h = (cur_bar_idx % 4 == 3) and (pos_in_bar >= 24)
                                     opp_toks = (TOK_KA, TOK_BIG_KA) if last_color[b] == 0 else (TOK_DON, TOK_BIG_DON)
                                     same_tk = TOK_DON if last_color[b] == 0 else TOK_KA
-                                    allow_mixed_h = (
-                                        (lvl_h >= c_prof.hard_mixed_min_level)
-                                        or (c_prof.name == "Balanced" and lvl_h >= 6 and (in_gg_h or is_turn_h))
-                                    )
+                                    allow_mixed_h = lvl_h >= c_prof.hard_mixed_min_level
                                     if allow_mixed_h:
-                                        # Never allow Big Notes mid-16th cluster; scale mixed 112/221/121 invite by Creativity preset
+                                        # Never allow Big Notes mid-16th cluster; scale mixed 112/221/121 invite by Creativity & level
                                         logits[b, opp_toks[1]] = neg_inf
+                                        is_lv6_cre = (lvl_h < 7)
                                         if run16_len[b] == 1:
-                                            pen_2nd = 1.05 if c_prof.name == "Safe" else (0.45 if c_prof.name == "Creative" else 0.70)
+                                            pen_2nd = 1.05 if (c_prof.name == "Safe" or is_lv6_cre) else (0.45 if c_prof.name == "Creative" else 0.70)
                                             logits[b, opp_toks[0]] -= pen_2nd
-                                        elif run16_len[b] == 2 and (in_gg_h or is_turn_h or c_prof.name == "Creative"):
+                                        elif run16_len[b] == 2 and (in_gg_h or is_turn_h or (c_prof.name == "Creative" and not is_lv6_cre)):
                                             if float(logits[b, opp_toks[0]].item()) > float(logits[b, TOK_EMPTY].item()) - 1.6:
-                                                mix_3rd = 0.15 if c_prof.name == "Safe" else (0.45 if c_prof.name == "Creative" else 0.35)
+                                                mix_3rd = 0.15 if (c_prof.name == "Safe" or is_lv6_cre) else (0.45 if c_prof.name == "Creative" else 0.35)
                                                 logits[b, opp_toks[0]] += mix_3rd
                                         if (in_gg_h or is_turn_h) and tib % 3 == 0 and run16_len[b] in (1, 2):
                                             best_h_l = float(max(logits[b, same_tk].item(), logits[b, opp_toks[0]].item()))

@@ -394,6 +394,120 @@ def _resolve_hard_cluster_color(
     return _color_of(int(out[cl[0]]))
 
 
+def _hard_mixed_ratio_bounds(
+    creativity: str,
+    course_level: Optional[int],
+) -> Optional[Tuple[float, float]]:
+    """Return allowed (min_mixed, max_mixed) 16th-cluster ratio for Hard, or None for 100% single-color.
+
+    Aligns with evaluator.py's Hard Single-Color 16th Discipline gate (>=88% on Lv<=6, >=65% on Lv>=7):
+      - Safe / Balanced: strictly single-color on Lv<=6; preset band on Lv>=7.
+      - Creative: caps Lv 6 mixed ratio to <=12% (>=88% single-color) and uses 25%-35% on Lv>=7.
+    """
+    c_prof = get_creativity_profile(creativity)
+    if course_level is None or course_level < c_prof.hard_mixed_min_level:
+        return None
+    if course_level < 7:
+        # Evaluator requires >=88% single-color (<=12% mixed) on Hard Lv <= 6
+        return (0.05, 0.12)
+    return c_prof.hard_mixed_ratio_range
+
+
+def _clamp_hard_mixed_16th_ratio(
+    out: np.ndarray,
+    gogo_ranges: List[Tuple[int, int]],
+    low_t: Optional[np.ndarray],
+    high_t: Optional[np.ndarray],
+    creativity: str = "Balanced",
+    course_level: Optional[int] = None,
+    ticks_per_meas: int = 48,
+    allow_promote: bool = True,
+) -> bool:
+    """Enforce Hard 16th-cluster single-color / mixed-color bounds consistently across polish & assembly.
+
+    Returns True if any token was modified.
+    """
+    cls_all_h = _find_16th_clusters(out)
+    if not cls_all_h:
+        return False
+
+    bounds = _hard_mixed_ratio_bounds(creativity, course_level)
+    changed = False
+
+    if bounds is None:
+        # Strictly 100% single-color Hard 16th clusters
+        for cl in cls_all_h:
+            if len({_color_of(int(out[t])) for t in cl}) > 1:
+                col = _resolve_hard_cluster_color(out, cl, low_t, high_t)
+                for t in cl:
+                    out[t] = _with_color(int(out[t]), col)
+                changed = True
+        return changed
+
+    min_mix_h, max_mix_h = bounds
+    mono_floor_h = 1.0 - max_mix_h
+    mono_ceil_h = 1.0 - min_mix_h
+    mono_target_h = 1.0 - 0.5 * (min_mix_h + max_mix_h)
+    gogo_set_h = {m for s_m, e_m in gogo_ranges for m in range(s_m, e_m + 1)}
+
+    mono_all_h = [cl for cl in cls_all_h if len({_color_of(int(out[t])) for t in cl}) == 1]
+    mono_ratio_all = len(mono_all_h) / float(len(cls_all_h))
+
+    if mono_ratio_all < mono_floor_h - 1e-9:
+        mixed_all = [cl for cl in cls_all_h if len({_color_of(int(out[t])) for t in cl}) > 1]
+        # Use exact ceil(mono_floor_h * N) so single-color ratio is guaranteed >= mono_floor_h
+        target_mono_cnt = int(np.ceil((mono_floor_h - 1e-9) * len(cls_all_h)))
+        need_mono = max(1, target_mono_cnt - len(mono_all_h))
+        # Preserve Go-Go / turnaround mixed clusters first; convert non-Go-Go excess back to single-color
+        mixed_all.sort(
+            key=lambda cl: (
+                1 if ((cl[0] // ticks_per_meas) in gogo_set_h or (cl[0] // ticks_per_meas) % 4 == 3) else 0,
+                cl[0],
+            )
+        )
+        for cl in mixed_all[:need_mono]:
+            col = _resolve_hard_cluster_color(out, cl, low_t, high_t)
+            for t in cl:
+                out[t] = _with_color(int(out[t]), col)
+            changed = True
+        return changed
+
+    if allow_promote:
+        cls_3 = [cl for cl in cls_all_h if len(cl) == 3]
+        max_mixed_allowed = int(np.floor((max_mix_h + 1e-9) * len(cls_all_h)))
+        cur_mixed_cnt = len(cls_all_h) - len(mono_all_h)
+        if len(cls_3) >= 6 and cur_mixed_cnt < max_mixed_allowed:
+            mono_3 = [cl for cl in cls_3 if len({_color_of(int(out[t])) for t in cl}) == 1]
+            mono_ratio_h = len(mono_3) / float(len(cls_3))
+            if mono_ratio_h > mono_ceil_h:
+                desired_add = max(1, int(round((mono_ratio_h - mono_target_h) * len(cls_3))))
+                need_mix = min(desired_add, max_mixed_allowed - cur_mixed_cnt)
+                if need_mix > 0:
+                    cands_mix = [
+                        cl
+                        for cl in mono_3
+                        if ((cl[0] // ticks_per_meas) in gogo_set_h or (cl[0] // ticks_per_meas) % 4 == 3)
+                        and all(out[t] not in (TOK_BIG_DON, TOK_BIG_KA) for t in cl)
+                    ]
+                    if len(cands_mix) < need_mix:
+                        cands_mix = [
+                            cl
+                            for cl in mono_3
+                            if all(out[t] not in (TOK_BIG_DON, TOK_BIG_KA) for t in cl)
+                        ]
+                    for m_idx_h, cl in enumerate(cands_mix[:need_mix]):
+                        c_base = _color_of(int(out[cl[0]]))
+                        if m_idx_h % 3 == 2 and (cl[0] % ticks_per_meas) != 0:
+                            pat = (c_base, 1 - c_base, c_base)  # 121 / 212
+                        else:
+                            pat = (c_base, c_base, 1 - c_base)  # 112 / 221
+                        for t, col in zip(cl, pat):
+                            out[t] = _with_color(int(out[t]), col)
+                        changed = True
+
+    return changed
+
+
 def _apply_audio_phrase_symmetry(
     out: np.ndarray,
     diff_name: str,
@@ -2262,13 +2376,9 @@ def _polish_ml_course_tokens(
     # ------------------------------------------------------------------
     # Pass 3: 16th-Note Cluster Grammar (Hard & Oni / Edit)
     # ------------------------------------------------------------------
-    allow_mixed_hard = (
-        (diff_name == "Hard")
-        and (course_level is not None)
-        and (course_level >= c_prof.hard_mixed_min_level)
-    )
+    hard_mix_bounds = _hard_mixed_ratio_bounds(c_prof.name, course_level) if diff_name == "Hard" else None
+    allow_mixed_hard = hard_mix_bounds is not None
     if diff_name == "Hard":
-        gogo_set_h = {m for s_m, e_m in gogo_ranges for m in range(s_m, e_m + 1)}
         # 3a. Cap len<=3, upgrade/clean 2-note 16ths into 3-note bursts, and preserve single-color on Lv<=6 (or allow 112/221/121 on Lv>=7)
         clusters = _find_16th_clusters(out)
         for cl in clusters:
@@ -2316,49 +2426,16 @@ def _polish_ml_course_tokens(
                     out[t] = _with_color(int(out[t]), col)
 
         # Keep mixed-color Hard 16th combos inside the Creativity preset's target band
-        # (Safe: ~10-15% at Lv7+; Balanced: ~18-30% at Lv7+; Creative: ~25-35% at Lv6+)
-        if allow_mixed_hard:
-            min_mix_h, max_mix_h = c_prof.hard_mixed_ratio_range
-            mono_floor_h = 1.0 - max_mix_h
-            mono_ceil_h = 1.0 - min_mix_h
-            mono_target_h = 1.0 - 0.5 * (min_mix_h + max_mix_h)
-            cls_all_h = _find_16th_clusters(out)
-            cls_3 = [cl for cl in cls_all_h if len(cl) == 3]
-            if len(cls_all_h) >= 4:
-                mono_all_h = [cl for cl in cls_all_h if len({_color_of(int(out[t])) for t in cl}) == 1]
-                mono_ratio_all = len(mono_all_h) / float(len(cls_all_h))
-                if mono_ratio_all < mono_floor_h:
-                    mixed_all = [cl for cl in cls_all_h if len({_color_of(int(out[t])) for t in cl}) > 1]
-                    need_mono = max(1, int(np.ceil((mono_floor_h + 0.02) * len(cls_all_h))) - len(mono_all_h))
-                    # Preserve Go-Go / turnaround mixed clusters first; convert non-Go-Go excess back to single-color
-                    mixed_all.sort(key=lambda cl: (1 if ((cl[0] // ticks_per_meas) in gogo_set_h or (cl[0] // ticks_per_meas) % 4 == 3) else 0, cl[0]))
-                    for cl in mixed_all[:need_mono]:
-                        col = _resolve_hard_cluster_color(out, cl, low_t, high_t)
-                        for t in cl:
-                            out[t] = _with_color(int(out[t]), col)
-                elif len(cls_3) >= 6:
-                    mono_3 = [cl for cl in cls_3 if len({_color_of(int(out[t])) for t in cl}) == 1]
-                    mono_ratio_h = len(mono_3) / float(len(cls_3))
-                    if mono_ratio_h > mono_ceil_h:
-                        need_mix = max(1, int(round((mono_ratio_h - mono_target_h) * len(cls_3))))
-                        cands_mix = [
-                            cl for cl in mono_3
-                            if ((cl[0] // ticks_per_meas) in gogo_set_h or (cl[0] // ticks_per_meas) % 4 == 3)
-                            and all(out[t] not in (TOK_BIG_DON, TOK_BIG_KA) for t in cl)
-                        ]
-                        if len(cands_mix) < need_mix:
-                            cands_mix = [
-                                cl for cl in mono_3
-                                if all(out[t] not in (TOK_BIG_DON, TOK_BIG_KA) for t in cl)
-                            ]
-                        for m_idx_h, cl in enumerate(cands_mix[:need_mix]):
-                            c_base = _color_of(int(out[cl[0]]))
-                            if m_idx_h % 3 == 2 and (cl[0] % ticks_per_meas) != 0:
-                                pat = (c_base, 1 - c_base, c_base)  # 121 / 212
-                            else:
-                                pat = (c_base, c_base, 1 - c_base)  # 112 / 221
-                            for t, col in zip(cl, pat):
-                                out[t] = _with_color(int(out[t]), col)
+        _clamp_hard_mixed_16th_ratio(
+            out,
+            gogo_ranges,
+            low_t,
+            high_t,
+            creativity=c_prof.name,
+            course_level=course_level,
+            ticks_per_meas=ticks_per_meas,
+            allow_promote=True,
+        )
 
         # Break any pre-existing Oni-style back-to-back 16th clusters across barlines (e.g. 1110 | 1110)
         _dechain_hard_16th_clusters(out, ticks_per_meas=ticks_per_meas, bpm=bpm)
@@ -2882,6 +2959,19 @@ def _polish_ml_course_tokens(
     if config.big_note_sensitivity > 0.01:
         _apply_musical_finale(
             out, diff_name, num_measures, rms_t, flux, low_t, high_t, big_cap, ticks_per_meas, allow_mixed_hard=allow_mixed_hard
+        )
+
+    # Final Hard mixed-16th ratio clamp so downstream passes (enrichment, repetition relief, finale) never drift
+    if diff_name == "Hard":
+        _clamp_hard_mixed_16th_ratio(
+            out,
+            gogo_ranges,
+            low_t,
+            high_t,
+            creativity=c_prof.name,
+            course_level=course_level,
+            ticks_per_meas=ticks_per_meas,
+            allow_promote=False,
         )
 
     return out
@@ -3548,7 +3638,8 @@ def _reconcile_ml_course_suite(
 
     # Cross-course Hard 16th-combo density check against Oni's 16th cluster count
     c_prof_suite = get_creativity_profile(getattr(config, "creativity", "Balanced"))
-    allow_mixed_hard_suite = (course_levels is not None) and (course_levels.get("Hard", 0) >= c_prof_suite.hard_mixed_min_level)
+    hard_level_suite = course_levels.get("Hard") if course_levels is not None else None
+    allow_mixed_hard_suite = _hard_mixed_ratio_bounds(c_prof_suite.name, hard_level_suite) is not None
     if "Hard" in polished_map and oni_arr is not None:
         oni_c_cnt = len(_find_16th_clusters(oni_arr))
         if _enrich_hard_16th_combos(
@@ -3620,5 +3711,30 @@ def _reconcile_ml_course_suite(
             flux=flux,
             bpm=bpm,
         )
+
+    # Final post-reconcile Hard mixed-16th ratio clamp (prevents enrichment / repetition relief from drifting below floor)
+    if "Hard" in polished_map:
+        if _clamp_hard_mixed_16th_ratio(
+            polished_map["Hard"],
+            gogo_ranges,
+            low_t,
+            high_t,
+            creativity=c_prof_suite.name,
+            course_level=hard_level_suite,
+            ticks_per_meas=ticks_per_meas,
+            allow_promote=False,
+        ):
+            _run_light_safety_cleanup(
+                polished_map["Hard"],
+                "Hard",
+                num_measures,
+                rms_t,
+                low_t,
+                high_t,
+                ticks_per_meas,
+                gogo_ranges=gogo_ranges,
+                flux=flux,
+                bpm=bpm,
+            )
 
     return polished_map

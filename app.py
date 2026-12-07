@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import inspect
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
@@ -318,7 +319,7 @@ def _update_lane_preview(tja_content: str, selected_course: str) -> str:
 
 
 def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
-    """Construct the Gradio Blocks application."""
+    """Construct the Gradio Blocks application (compatible with Gradio 4.44+, 5.x, and 6.x)."""
     ffmpeg_ok = True
     ffmpeg_warning = ""
     try:
@@ -327,7 +328,17 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
         ffmpeg_ok = False
         ffmpeg_warning = str(exc)
 
-    with gr.Blocks(title="YT-to-TJA — YouTube to Taiko Beatmap Generator") as demo:
+    html_supports_js_on_load = "js_on_load" in inspect.signature(gr.HTML.__init__).parameters
+    blocks_params = inspect.signature(gr.Blocks.__init__).parameters
+    blocks_kwargs: dict[str, Any] = {"title": "YT-to-TJA — YouTube to Taiko Beatmap Generator"}
+    if not html_supports_js_on_load and "js" in blocks_params:
+        blocks_kwargs["js"] = TAIKO_PREVIEW_SYNC_JS
+    if "css" in blocks_params:
+        blocks_kwargs["css"] = CUSTOM_CSS
+    if "theme" in blocks_params:
+        blocks_kwargs["theme"] = gr.themes.Soft(primary_hue="orange", secondary_hue="sky")
+
+    with gr.Blocks(**blocks_kwargs) as demo:
         tja_state = gr.State(value="")
         output_dir_state = gr.State(value=str(output_dir))
 
@@ -491,12 +502,14 @@ def build_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> gr.Blocks:
                     value="Oni",
                     label="Visual Lane Preview Course",
                 )
+                lane_html_kwargs: dict[str, Any] = {"elem_id": "taiko-lane-preview"}
+                if html_supports_js_on_load:
+                    lane_html_kwargs["js_on_load"] = TAIKO_PREVIEW_SYNC_JS
                 lane_preview = gr.HTML(
                     "<div style='padding:14px;border:1px dashed #45475a;border-radius:10px;color:#888;'>"
                     "Audio-synced Taiko note-lane preview (measure timestamps, section/#GOGOSTART badges, and live playhead) will render here."
                     "</div>",
-                    elem_id="taiko-lane-preview",
-                    js_on_load=TAIKO_PREVIEW_SYNC_JS,
+                    **lane_html_kwargs,
                 )
 
                 stats_table = gr.Dataframe(
@@ -624,13 +637,19 @@ def main() -> None:
     args = parser.parse_args()
 
     demo = build_demo(output_dir=args.output_dir)
-    demo.launch(
-        server_name=args.host,
-        server_port=args.port,
-        share=args.share,
-        theme=gr.themes.Soft(primary_hue="orange", secondary_hue="sky"),
-        css=CUSTOM_CSS,
-    )
+    launch_params = inspect.signature(demo.launch).parameters
+    launch_kwargs: dict[str, Any] = {
+        "server_name": args.host,
+        "server_port": args.port,
+        "share": args.share,
+    }
+    if "theme" in launch_params:
+        launch_kwargs["theme"] = gr.themes.Soft(primary_hue="orange", secondary_hue="sky")
+    if "css" in launch_params:
+        launch_kwargs["css"] = CUSTOM_CSS
+    if "js" in launch_params and "js_on_load" not in inspect.signature(gr.HTML.__init__).parameters:
+        launch_kwargs["js"] = TAIKO_PREVIEW_SYNC_JS
+    demo.launch(**launch_kwargs)
 
 
 if __name__ == "__main__":

@@ -699,7 +699,8 @@ def _detect_intro_phase_jump_bpm_change(
     while intro_origin < -0.40 * beat_main:
         intro_origin += 4.0 * beat_main
 
-    main_m_dur = 4.0 * beat_main
+    bpm_main_r = round(bpm_main, 2)
+    main_m_dur = 240.0 / bpm_main_r
     n_full = max(1, int(round((t_main_start - intro_origin - main_m_dur) / main_m_dur)))
     bridge_dur = t_main_start - (intro_origin + n_full * main_m_dur)
     while bridge_dur < 0.72 * main_m_dur and n_full > 1:
@@ -713,7 +714,6 @@ def _detect_intro_phase_jump_bpm_change(
         return None
 
     bpm_bridge = round(240.0 / bridge_dur, 2)
-    bpm_main_r = round(bpm_main, 2)
     if bpm_bridge == bpm_main_r or bpm_bridge < 0.65 * bpm_main_r or bpm_bridge > 1.45 * bpm_main_r:
         return None
 

@@ -2030,6 +2030,56 @@ def test_live_rubato_beat_grid_tracks_ritardando_and_skips_constant_bpm():
     assert _detect_live_rubato_beat_grid(env_const, sr, hop, 164.0, const_starts, {}, dur) is None
 
 
+def test_preview_html_chunks_long_200bar_svg_and_guards_malformed_measure():
+    """render_tja_preview_html keeps every <svg> <= 30,000px on 200-bar charts and survives #MEASURE 4/0."""
+    import re
+    from yt_to_tja.visualizer import render_tja_preview_html
+
+    lines = [
+        "TITLE:Long 200-Bar Song",
+        "SUBTITLE:--Tester",
+        "BPM:160.00",
+        "WAVE:audio.ogg",
+        "OFFSET:-1.000",
+        "DEMOSTART:15.00",
+        "GENRE:Variety",
+        "SCOREMODE:2",
+        "",
+        "COURSE:Oni",
+        "LEVEL:9",
+        "BALLOON:",
+        "SCOREINIT:340,1000",
+        "SCOREDIFF:90",
+        "",
+        "#START",
+    ]
+    for m in range(200):
+        if m == 10:
+            lines.append("#MEASURE 4/0")  # Malformed denominator must NOT crash with ZeroDivisionError!
+        if m == 32:
+            lines.append("#GOGOSTART")
+        if m == 64:
+            lines.append("#GOGOEND")
+        if m == 63:
+            # Roll crossing chunk boundary (measure 63 -> 64)
+            lines.append("5000000000000000,")
+        elif m == 64:
+            lines.append("0000800010201020,")
+        else:
+            lines.append("1020112010201000,")
+    lines.extend(["#END", ""])
+    tja_text = "\n".join(lines)
+
+    rendered = render_tja_preview_html(tja_text, course="Oni")
+    widths = [int(w) for w in re.findall(r'<svg[^>]*\bwidth="(\d+)"', rendered)]
+    assert len(widths) >= 4, f"Expected chunked <svg> blocks for 200 measures, got {len(widths)} ({widths})"
+    assert all(w <= 30000 for w in widths), f"Found oversized <svg> exceeding 30,000px: {widths}"
+    assert sum(widths) == 200 * 240
+    assert "taiko-playhead" in rendered
+    assert "taiko-active-bar" in rendered
+
+
+
 
 
 

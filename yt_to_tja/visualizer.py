@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 
+CHUNK_MEASURES = 64  # 64 * 240px = 15,360px per <svg>, well under 32,767px browser GPU limit
+
+
 @dataclass
 class TimedMeasure:
     """Single parsed TJA measure with exact audio timestamps and section metadata."""
@@ -140,7 +143,7 @@ def _extract_timed_course_measures(tja_content: str, target_course: str) -> List
                 cmd, arg = it[1], it[2]
                 if cmd == "#MEASURE":
                     mm = re.match(r"([0-9.]+)\s*/\s*([0-9.]+)", arg)
-                    if mm:
+                    if mm and float(mm.group(1)) > 0 and float(mm.group(2)) > 0:
                         num, den = float(mm.group(1)), float(mm.group(2))
                 elif cmd == "#GOGOSTART":
                     if not in_gogo:
@@ -158,7 +161,7 @@ def _extract_timed_course_measures(tja_content: str, target_course: str) -> List
                     except ValueError:
                         pass
 
-        meas_beats = 4.0 * (num / den)
+        meas_beats = 4.0 * (num / den) if den > 0 else 4.0
         m_start = t_sec
         m_bpm = bpm
 
@@ -234,6 +237,7 @@ TAIKO_PREVIEW_SYNC_JS = r"""
   let rafId = null;
   let lastActiveIdx = -1;
   let boundRoot = null;
+  let manualJumpUntil = 0;
 
   function formatTime(sec) {
     const s = Math.max(0, Number(sec) || 0);
@@ -247,7 +251,6 @@ TAIKO_PREVIEW_SYNC_JS = r"""
     if (wrap) {
       const a = wrap.querySelector("audio");
       if (a) return a;
-      // Search shadow DOM if Gradio wraps WaveSurfer/audio inside shadowRoot
       const all = wrap.querySelectorAll("*");
       for (const el of all) {
         if (el.shadowRoot) {
@@ -262,19 +265,19 @@ TAIKO_PREVIEW_SYNC_JS = r"""
   function bindInteractions(root) {
     if (!root || root === boundRoot) return;
     boundRoot = root;
-    const svg = root.querySelector("svg.taiko-lane-svg");
+    const track = root.querySelector(".taiko-lane-track");
     const scrollBox = root.querySelector(".taiko-lane-scroll");
     const raw = root.getAttribute("data-measures");
     if (!raw) return;
     let measures = [];
     try { measures = JSON.parse(raw); } catch (e) { return; }
 
-    // Click anywhere on the SVG lane to seek the audio player
-    if (svg && !svg.dataset.taikoSeekBound) {
-      svg.dataset.taikoSeekBound = "1";
-      svg.style.cursor = "pointer";
-      svg.addEventListener("click", (ev) => {
-        const rect = svg.getBoundingClientRect();
+    // Click anywhere on the chunked SVG lane track to seek the audio player
+    if (track && !track.dataset.taikoSeekBound) {
+      track.dataset.taikoSeekBound = "1";
+      track.style.cursor = "pointer";
+      track.addEventListener("click", (ev) => {
+        const rect = track.getBoundingClientRect();
         const clickX = ev.clientX - rect.left;
         for (const m of measures) {
           if (clickX >= m.x && clickX <= m.x + m.w) {
@@ -290,13 +293,14 @@ TAIKO_PREVIEW_SYNC_JS = r"""
       });
     }
 
-    // Section jump pills
+    // Section jump pills (suppress instant snap-scroll briefly so smooth scroll completes cleanly)
     root.querySelectorAll(".taiko-sec-pill").forEach((btn) => {
       if (btn.dataset.taikoJumpBound) return;
       btn.dataset.taikoJumpBound = "1";
       btn.addEventListener("click", () => {
         const t = parseFloat(btn.getAttribute("data-time") || "0");
         const x = parseFloat(btn.getAttribute("data-x") || "0");
+        manualJumpUntil = performance.now() + 450;
         if (scrollBox) {
           scrollBox.scrollTo({ left: Math.max(0, x - 48), behavior: "smooth" });
         }
@@ -349,20 +353,20 @@ TAIKO_PREVIEW_SYNC_JS = r"""
             const frac = Math.max(0, Math.min(1, (curT - m.s) / dur));
             const px = m.x + frac * m.w;
             if (playhead) {
-              playhead.setAttribute("x1", px.toFixed(1));
-              playhead.setAttribute("x2", px.toFixed(1));
-              playhead.setAttribute("opacity", "1");
+              playhead.style.left = `${px.toFixed(1)}px`;
+              playhead.style.opacity = "1";
             }
             if (activeBox) {
-              activeBox.setAttribute("x", m.x.toFixed(1));
-              activeBox.setAttribute("width", m.w.toFixed(1));
-              activeBox.setAttribute("opacity", "1");
+              activeBox.style.left = `${m.x.toFixed(1)}px`;
+              activeBox.style.width = `${m.w.toFixed(1)}px`;
+              activeBox.style.opacity = "1";
             }
             if (statusEl) {
               const tag = m.gogo ? `★ ${m.sec}` : m.sec;
               statusEl.textContent = `Playhead: ${formatTime(curT)} · M${m.m} · ${tag}`;
             }
-            if (scrollBox && (!autoScrollChk || autoScrollChk.checked) && (!audio.paused || activeIdx !== lastActiveIdx)) {
+            const allowSnap = performance.now() >= manualJumpUntil;
+            if (allowSnap && scrollBox && (!autoScrollChk || autoScrollChk.checked) && (!audio.paused || activeIdx !== lastActiveIdx)) {
               const viewW = scrollBox.clientWidth || 600;
               const targetLeft = Math.max(0, px - viewW * 0.35);
               if (!audio.paused || Math.abs(scrollBox.scrollLeft - targetLeft) > 80) {
@@ -372,10 +376,9 @@ TAIKO_PREVIEW_SYNC_JS = r"""
             lastActiveIdx = activeIdx;
           } else if (playhead && statusEl) {
             const firstM = measures[0];
-            playhead.setAttribute("x1", firstM.x.toFixed(1));
-            playhead.setAttribute("x2", firstM.x.toFixed(1));
-            playhead.setAttribute("opacity", curT > 0 ? "0.7" : "0.35");
-            if (activeBox) activeBox.setAttribute("opacity", "0");
+            playhead.style.left = `${firstM.x.toFixed(1)}px`;
+            playhead.style.opacity = curT > 0 ? "0.7" : "0.35";
+            if (activeBox) activeBox.style.opacity = "0";
             statusEl.textContent = `Playhead: ${formatTime(curT)} · Lead-in (M1 starts ${formatTime(firstM.s)})`;
           }
         }
@@ -397,7 +400,7 @@ def render_tja_visual_preview(
     course: str = "Oni",
     max_measures: Optional[int] = None,
 ) -> str:
-    """Render an audio-synced scrolling Taiko note-lane preview with measure timestamps & section badges."""
+    """Render an audio-synced scrolling Taiko note-lane preview with chunked SVGs, timestamps & section badges."""
     timed_measures = _extract_timed_course_measures(tja_content, course)
     if not timed_measures:
         return "<div style='padding:16px;color:#888;'>No chart measures to preview yet.</div>"
@@ -407,154 +410,164 @@ def render_tja_visual_preview(
     lane_height = 84
     header_height = 34
     pad_left = 18
-    total_width = pad_left * 2 + len(shown) * measure_width
     svg_height = header_height + lane_height + 10
     note_y = header_height + lane_height // 2
 
-    svg_parts: List[str] = [
-        f'<svg class="taiko-lane-svg" xmlns="http://www.w3.org/2000/svg" width="{total_width}" height="{svg_height}" '
-        f'viewBox="0 0 {total_width} {svg_height}" style="display:block;">',
-        # Lane dark background
-        f'<rect x="0" y="{header_height}" width="{total_width}" height="{lane_height}" rx="8" fill="#1e1e26" />',
-        # Center guide line
-        f'<line x1="0" y1="{note_y}" x2="{total_width}" y2="{note_y}" stroke="#313244" stroke-width="1" stroke-dasharray="4 4" />',
-    ]
-
-    # Build measure metadata payload for HTML5 audio-synced playhead & section jump pills
+    # Build global measure sync metadata & section jump pills
     sync_payload: List[Dict[str, object]] = []
     section_jumps: List[Tuple[str, float, float, bool]] = []
     prev_sec = ""
-
-    # Pass 1: Go-Go backdrop, active-measure markers, timestamps, section/#GOGOSTART badges, beat lines
     for m_pos, tm in enumerate(shown):
-        x0 = pad_left + m_pos * measure_width
+        gx0 = pad_left + m_pos * measure_width
         sync_payload.append(
             {
                 "m": tm.index + 1,
                 "s": round(tm.start_sec, 3),
                 "e": round(tm.end_sec, 3),
-                "x": x0,
+                "x": gx0,
                 "w": measure_width,
                 "gogo": tm.is_gogo,
                 "sec": tm.section,
             }
         )
         if tm.section != prev_sec:
-            section_jumps.append((tm.section, tm.start_sec, float(x0), tm.is_gogo))
+            section_jumps.append((tm.section, tm.start_sec, float(gx0), tm.is_gogo))
             prev_sec = tm.section
 
-        if tm.is_gogo:
-            svg_parts.append(
-                f'<rect x="{x0}" y="{header_height}" width="{measure_width}" height="{lane_height}" '
-                f'fill="rgba(255, 196, 0, 0.16)" />'
-            )
-            svg_parts.append(
-                f'<rect x="{x0}" y="{header_height}" width="{measure_width}" height="4" fill="#ffb703" />'
-            )
-
-        # Measure barline
-        bar_stroke = "#ffb703" if tm.is_gogo_start else "#585b70"
-        bar_w = 3 if tm.is_gogo_start else 2
-        svg_parts.append(
-            f'<line x1="{x0}" y1="{header_height}" x2="{x0}" y2="{header_height + lane_height}" '
-            f'stroke="{bar_stroke}" stroke-width="{bar_w}" />'
-        )
-
-        # Measure number + timestamp label
-        ts_str = _format_mmss(tm.start_sec)
-        label = f"M{tm.index + 1} · {ts_str}"
-        label_color = "#ffd166" if tm.is_gogo else "#a6adc8"
-        svg_parts.append(
-            f'<text x="{x0 + 5}" y="13" fill="{label_color}" font-size="10" font-family="monospace">{html.escape(label)}</text>'
-        )
-
-        # Section / #GOGOSTART badge right under timestamp on section transitions or Go-Go starts
-        is_sec_start = (m_pos == 0) or (shown[m_pos - 1].section != tm.section)
-        if tm.is_gogo_start:
-            svg_parts.append(
-                f'<rect x="{x0 + 4}" y="17" width="84" height="14" rx="4" fill="#ffb703" />'
-                f'<text x="{x0 + 9}" y="27" fill="#11111b" font-size="9" font-weight="700" font-family="sans-serif">#GOGOSTART</text>'
-            )
-        elif is_sec_start and tm.section:
-            badge_bg = "#2b3a55" if not tm.is_gogo else "#ffb703"
-            badge_fg = "#cdd6f4" if not tm.is_gogo else "#11111b"
-            bw = max(44, len(tm.section) * 7 + 12)
-            svg_parts.append(
-                f'<rect x="{x0 + 4}" y="17" width="{bw}" height="14" rx="4" fill="{badge_bg}" />'
-                f'<text x="{x0 + 9}" y="27" fill="{badge_fg}" font-size="9" font-weight="700" font-family="sans-serif">{html.escape(tm.section)}</text>'
-            )
-
-        # Subtle quarter-note beat lines
-        for b in (1, 2, 3):
-            bx = x0 + b * (measure_width / 4.0)
-            svg_parts.append(
-                f'<line x1="{bx:.1f}" y1="{header_height + 6}" x2="{bx:.1f}" y2="{header_height + lane_height - 6}" stroke="#2b2d3c" stroke-width="1" />'
-            )
-
-    # Dynamic active-measure highlight rectangle (controlled by audio-sync playhead)
-    svg_parts.append(
-        f'<rect class="taiko-active-bar" x="{pad_left}" y="{header_height}" width="{measure_width}" '
-        f'height="{lane_height}" fill="rgba(137, 180, 250, 0.14)" stroke="#89b4fa" stroke-width="2" '
-        f'rx="4" opacity="0" pointer-events="none" />'
-    )
-
-    # Pass 2: Draw drumroll yellow bars and balloon orange bars underneath notes
-    roll_start_x = None
+    # Pre-compute global drumroll/balloon spans (in track-local coords starting at 0 for M1)
+    roll_spans: List[Tuple[float, float, bool]] = []
+    roll_start_lx: Optional[float] = None
     roll_is_balloon = False
     for m_pos, tm in enumerate(shown):
-        x0 = pad_left + m_pos * measure_width
+        lx0 = m_pos * measure_width
         digits = tm.digits
         n_div = max(1, len(digits))
         for s_idx, ch in enumerate(digits):
-            nx = x0 + (s_idx / float(n_div)) * measure_width
+            nx = lx0 + (s_idx / float(n_div)) * measure_width
             if ch in ("5", "6", "7", "9"):
-                roll_start_x = nx
+                roll_start_lx = nx
                 roll_is_balloon = ch in ("7", "9")
-            elif ch == "8" and roll_start_x is not None:
-                bar_w = max(8.0, nx - roll_start_x)
-                fill_color = "#ff6b35" if roll_is_balloon else "#f9c74f"
-                svg_parts.append(
-                    f'<rect x="{roll_start_x:.1f}" y="{note_y - 12}" width="{bar_w:.1f}" height="24" '
-                    f'rx="12" fill="{fill_color}" stroke="#ffffff" stroke-width="2.5" />'
-                )
-                roll_start_x = None
+            elif ch == "8" and roll_start_lx is not None:
+                roll_spans.append((roll_start_lx, max(roll_start_lx + 8.0, nx), roll_is_balloon))
+                roll_start_lx = None
                 roll_is_balloon = False
-    if roll_start_x is not None:
-        end_x = pad_left + len(shown) * measure_width
-        svg_parts.append(
-            f'<rect x="{roll_start_x:.1f}" y="{note_y - 12}" width="{max(8.0, end_x - roll_start_x):.1f}" height="24" '
-            f'rx="12" fill="#f9c74f" stroke="#ffffff" stroke-width="2.5" />'
-        )
+    if roll_start_lx is not None:
+        end_lx = float(len(shown) * measure_width)
+        roll_spans.append((roll_start_lx, max(roll_start_lx + 8.0, end_lx), roll_is_balloon))
 
-    # Pass 3: Draw notes (Don = #f34728 red, Ka = #3ab5e8 blue, Big = larger radius)
-    for m_pos, tm in enumerate(shown):
-        x0 = pad_left + m_pos * measure_width
-        digits = tm.digits
-        n_div = max(1, len(digits))
-        for s_idx, ch in enumerate(digits):
-            if ch not in ("1", "2", "3", "4"):
-                continue
-            nx = x0 + (s_idx / float(n_div)) * measure_width
-            is_don = ch in ("1", "3")
-            is_big = ch in ("3", "4")
-            r = 16 if is_big else 11
-            fill = "#f34728" if is_don else "#3ab5e8"
-            svg_parts.append(
-                f'<circle cx="{nx:.1f}" cy="{note_y}" r="{r}" fill="{fill}" stroke="#ffffff" stroke-width="2.5" />'
-            )
-            if is_big:
+    # Render chunked <svg> blocks (<= 64 measures / 15,360px each) to stay safely under 32,767px GPU limits
+    chunk_svgs: List[str] = []
+    for chunk_start in range(0, len(shown), CHUNK_MEASURES):
+        chunk = shown[chunk_start : chunk_start + CHUNK_MEASURES]
+        chunk_w = len(chunk) * measure_width
+        chunk_lx0 = float(chunk_start * measure_width)
+        chunk_lx1 = chunk_lx0 + float(chunk_w)
+
+        svg_parts: List[str] = [
+            f'<svg class="taiko-lane-svg" xmlns="http://www.w3.org/2000/svg" width="{chunk_w}" height="{svg_height}" '
+            f'viewBox="0 0 {chunk_w} {svg_height}" style="display:block;flex:0 0 auto;">',
+            f'<rect x="0" y="{header_height}" width="{chunk_w}" height="{lane_height}" fill="#1e1e26" />',
+            f'<line x1="0" y1="{note_y}" x2="{chunk_w}" y2="{note_y}" stroke="#313244" stroke-width="1" stroke-dasharray="4 4" />',
+        ]
+
+        # Pass 1: Go-Go backdrop, barlines, timestamps, section/#GOGOSTART badges, beat ticks
+        for local_idx, tm in enumerate(chunk):
+            m_pos = chunk_start + local_idx
+            x0 = local_idx * measure_width
+            if tm.is_gogo:
                 svg_parts.append(
-                    f'<circle cx="{nx:.1f}" cy="{note_y}" r="{r - 5}" fill="none" stroke="rgba(255,255,255,0.55)" stroke-width="1.5" />'
+                    f'<rect x="{x0}" y="{header_height}" width="{measure_width}" height="{lane_height}" '
+                    f'fill="rgba(255, 196, 0, 0.16)" />'
+                )
+                svg_parts.append(
+                    f'<rect x="{x0}" y="{header_height}" width="{measure_width}" height="4" fill="#ffb703" />'
                 )
 
-    # Audio-synced vertical playhead cursor line on top of notes
-    svg_parts.append(
-        f'<line class="taiko-playhead" x1="{pad_left}" y1="{header_height - 4}" x2="{pad_left}" '
-        f'y2="{header_height + lane_height + 4}" stroke="#f5e0dc" stroke-width="2.5" opacity="0.35" pointer-events="none" />'
-    )
+            bar_stroke = "#ffb703" if tm.is_gogo_start else "#585b70"
+            bar_w = 3 if tm.is_gogo_start else 2
+            svg_parts.append(
+                f'<line x1="{x0}" y1="{header_height}" x2="{x0}" y2="{header_height + lane_height}" '
+                f'stroke="{bar_stroke}" stroke-width="{bar_w}" />'
+            )
 
-    svg_parts.append("</svg>")
-    svg_html = "".join(svg_parts)
+            ts_str = _format_mmss(tm.start_sec)
+            label = f"M{tm.index + 1} · {ts_str}"
+            label_color = "#ffd166" if tm.is_gogo else "#a6adc8"
+            svg_parts.append(
+                f'<text x="{x0 + 5}" y="13" fill="{label_color}" font-size="10" font-family="monospace">{html.escape(label)}</text>'
+            )
+
+            is_sec_start = (m_pos == 0) or (shown[m_pos - 1].section != tm.section)
+            if tm.is_gogo_start:
+                svg_parts.append(
+                    f'<rect x="{x0 + 4}" y="17" width="84" height="14" rx="4" fill="#ffb703" />'
+                    f'<text x="{x0 + 9}" y="27" fill="#11111b" font-size="9" font-weight="700" font-family="sans-serif">#GOGOSTART</text>'
+                )
+            elif is_sec_start and tm.section:
+                badge_bg = "#2b3a55" if not tm.is_gogo else "#ffb703"
+                badge_fg = "#cdd6f4" if not tm.is_gogo else "#11111b"
+                bw = max(44, len(tm.section) * 7 + 12)
+                svg_parts.append(
+                    f'<rect x="{x0 + 4}" y="17" width="{bw}" height="14" rx="4" fill="{badge_bg}" />'
+                    f'<text x="{x0 + 9}" y="27" fill="{badge_fg}" font-size="9" font-weight="700" font-family="sans-serif">{html.escape(tm.section)}</text>'
+                )
+
+            for b in (1, 2, 3):
+                bx = x0 + b * (measure_width / 4.0)
+                svg_parts.append(
+                    f'<line x1="{bx:.1f}" y1="{header_height + 6}" x2="{bx:.1f}" y2="{header_height + lane_height - 6}" stroke="#2b2d3c" stroke-width="1" />'
+                )
+
+        # Pass 2: Draw drumroll/balloon segments overlapping this chunk
+        for r_s, r_e, is_bal in roll_spans:
+            if r_e <= chunk_lx0 or r_s >= chunk_lx1:
+                continue
+            seg_s = max(r_s, chunk_lx0) - chunk_lx0
+            seg_e = min(r_e, chunk_lx1) - chunk_lx0
+            bar_w = max(8.0, seg_e - seg_s)
+            fill_color = "#ff6b35" if is_bal else "#f9c74f"
+            svg_parts.append(
+                f'<rect x="{seg_s:.1f}" y="{note_y - 12}" width="{bar_w:.1f}" height="24" '
+                f'rx="12" fill="{fill_color}" stroke="#ffffff" stroke-width="2.5" />'
+            )
+
+        # Pass 3: Draw notes (Don = #f34728 red, Ka = #3ab5e8 blue, Big = larger radius)
+        for local_idx, tm in enumerate(chunk):
+            x0 = local_idx * measure_width
+            digits = tm.digits
+            n_div = max(1, len(digits))
+            for s_idx, ch in enumerate(digits):
+                if ch not in ("1", "2", "3", "4"):
+                    continue
+                nx = x0 + (s_idx / float(n_div)) * measure_width
+                is_don = ch in ("1", "3")
+                is_big = ch in ("3", "4")
+                r = 16 if is_big else 11
+                fill = "#f34728" if is_don else "#3ab5e8"
+                svg_parts.append(
+                    f'<circle cx="{nx:.1f}" cy="{note_y}" r="{r}" fill="{fill}" stroke="#ffffff" stroke-width="2.5" />'
+                )
+                if is_big:
+                    svg_parts.append(
+                        f'<circle cx="{nx:.1f}" cy="{note_y}" r="{r - 5}" fill="none" stroke="rgba(255,255,255,0.55)" stroke-width="1.5" />'
+                    )
+
+        svg_parts.append("</svg>")
+        chunk_svgs.append("".join(svg_parts))
+
+    # Seamless track wrapper with CSS overlay active-measure highlight & playhead across all SVG chunks
+    track_html = (
+        f"<div class='taiko-lane-track' style='position:relative;display:inline-flex;flex-direction:row;"
+        f"align-items:flex-start;padding-left:{pad_left}px;padding-right:{pad_left}px;background:#1e1e26;border-radius:8px;'>"
+        + "".join(chunk_svgs)
+        + f"<div class='taiko-active-bar' style='position:absolute;top:{header_height}px;left:{pad_left}px;"
+        f"width:{measure_width}px;height:{lane_height}px;background:rgba(137,180,250,0.14);"
+        f"border:2px solid #89b4fa;border-radius:4px;box-sizing:border-box;opacity:0;pointer-events:none;'></div>"
+        + f"<div class='taiko-playhead' style='position:absolute;top:{header_height - 4}px;left:{pad_left}px;"
+        f"width:2.5px;height:{lane_height + 8}px;background:#f5e0dc;box-shadow:0 0 6px rgba(245,224,220,0.75);"
+        f"opacity:0.35;pointer-events:none;transform:translateX(-1.25px);'></div>"
+        + "</div>"
+    )
 
     truncated_note = (
         f" (showing first {len(shown)} of {len(timed_measures)} measures)"
@@ -562,7 +575,6 @@ def render_tja_visual_preview(
         else f" ({len(timed_measures)} measures)"
     )
 
-    # Section quick-jump buttons
     jump_pills_html = "".join(
         f"<button type='button' class='taiko-sec-pill' data-time='{t_sec:.3f}' data-x='{x_pos:.1f}' "
         f"style='border:1px solid {'#ffb703' if is_gg else '#45475a'};background:{'rgba(255,183,3,0.18)' if is_gg else '#1e1e2e'};"
@@ -592,7 +604,7 @@ def render_tja_visual_preview(
         "<input type='checkbox' class='taiko-autoscroll-toggle' checked /> Auto-scroll playhead</label>"
         "</div>"
         f"<div style='display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;'>{jump_pills_html}</div>"
-        f"<div class='taiko-lane-scroll' style='overflow-x:auto;padding-bottom:6px;'>{svg_html}</div>"
+        f"<div class='taiko-lane-scroll' style='overflow-x:auto;padding-bottom:6px;'>{track_html}</div>"
         "</div>"
     )
 
